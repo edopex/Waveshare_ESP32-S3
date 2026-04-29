@@ -41,6 +41,9 @@ esphome:
       - lambda: |-
           // Reseteamos el contador de actividad al arrancar
           lv_disp_trig_activity(id(screen).get_disp());
+          // Ocultar cuadro negro inicial
+          lv_obj_add_flag(id(blackout_screen), LV_OBJ_FLAG_HIDDEN);
+      - script.execute: screen_timer
 
 psram:
   mode: octal
@@ -83,7 +86,7 @@ esp32:
 # Enable logging
 ################################################################################
 logger:
-  level: DEBUG # Cambia de ERROR a WARN para ver qué está fallando justo antes de caerse
+  level: WARN # Cambiado a WARN para ahorrar recursos
   baud_rate: 115200
 #######################################
 #number
@@ -558,9 +561,8 @@ sensor:
             float v = x;
             if (v > 5.0 || v < 2.0) return;
 
-            // Ajustamos el rango de porcentaje para que sea más sensible
-            // 3.4V será 0% y 4.0V será 100% (rango útil real)
-            int pct = (int)((v - 3.4) * 166); 
+            // Ajustamos el rango de porcentaje para una batería LiPo (aprox 3.2V a 4.2V)
+            int pct = (int)((v - 3.2) * 100); 
             
             if (pct > 100) pct = 100;
             if (pct < 0) pct = 0;
@@ -1007,7 +1009,7 @@ lvgl:
   log_level: none
   color_depth: 16
   buffer_size: 5%       # REDUCIDO para mejorar latencia
-  update_interval: 1000ms
+  update_interval: 33ms # 30fps aprox para animaciones fluidas
   text_font: ui_font_16
   width: 800
   height: 480
