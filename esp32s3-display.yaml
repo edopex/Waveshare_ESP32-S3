@@ -29,6 +29,7 @@ globals: ##to set default reboot behavior
 esphome:
   name: ${device_internal_name}
   friendly_name: ${device_friendly_name}
+  min_version: 2025.7.2
   platformio_options:
     build_flags: "-DBOARD_HAS_PSRAM"
     board_build.arduino.memory_type: qio_opi
@@ -122,6 +123,9 @@ number:
 ################################################################################
 api:
   reboot_timeout: 0s
+  # TODO: volver a habilitar cuando se pruebe con la clave configurada en HA
+  # encryption:
+  #   key: !secret api_encryption_key2
 
   on_client_connected:
     - lambda: |-
@@ -133,8 +137,6 @@ api:
         auto icon = id(ha_status_widget);
         lv_obj_set_style_img_recolor(icon, id(my_red), LV_PART_MAIN);
         lv_obj_set_style_img_recolor_opa(icon, 255, LV_PART_MAIN);
- #  encryption:
- #    key: !secret api_encryption_key2
   # Eliminada la línea 'keepalive' que causaba el error.
 
 ################################################################################
@@ -223,12 +225,6 @@ switch:
       mode: output
       inverted: false
     restore_mode: ALWAYS_ON
-
-  # Pruebas
-  - platform: homeassistant
-    id: control_dispositivo_ha
-    name: prueba
-    entity_id: light.hexagon
 
   # ================= TAB 1 =================
 
@@ -357,18 +353,18 @@ switch:
     name: pc
     entity_id: switch.pcgaming_pc_gaming_outlet
     on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id12), LV_STATE_CHECKED);
+      - lambda: lv_obj_add_state(id(btn_Tab2_id10), LV_STATE_CHECKED);
     on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id12), LV_STATE_CHECKED);
+      - lambda: lv_obj_clear_state(id(btn_Tab2_id10), LV_STATE_CHECKED);
   # 12.2. PC LAN (Botón id13)
   - platform: homeassistant
     id: pc_lan_switch
     name: pc_lan
     entity_id: switch.encender_pc
     on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id13), LV_STATE_CHECKED);
+      - lambda: lv_obj_add_state(id(btn_Tab2_id11), LV_STATE_CHECKED);
     on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id13), LV_STATE_CHECKED);
+      - lambda: lv_obj_clear_state(id(btn_Tab2_id11), LV_STATE_CHECKED);
     # 12.3. VolumeUp (Botón id14)
   - platform: homeassistant
     id: homeUp
@@ -435,7 +431,7 @@ switch:
       - lambda: lv_obj_add_state(id(btn_Tab2_id4), LV_STATE_CHECKED);
     on_turn_off:
       - lambda: lv_obj_clear_state(id(btn_Tab2_id4), LV_STATE_CHECKED);
-  # 17. Anycubic  (Botón Tab2 id5)
+  # 18. Anycubic  (Botón Tab2 id5)
   - platform: homeassistant
     id: anycubic_enchufe
     name: anycubic
@@ -444,7 +440,7 @@ switch:
       - lambda: lv_obj_add_state(id(btn_Tab2_id5), LV_STATE_CHECKED);
     on_turn_off:
       - lambda: lv_obj_clear_state(id(btn_Tab2_id5), LV_STATE_CHECKED);
-  # 18. Gabinete  (Botón Tab2 id6)
+  # 19. Gabinete  (Botón Tab2 id6)
   - platform: homeassistant
     id: gabinete_enchufe
     name: gabinete
@@ -453,7 +449,7 @@ switch:
       - lambda: lv_obj_add_state(id(btn_Tab2_id6), LV_STATE_CHECKED);
     on_turn_off:
       - lambda: lv_obj_clear_state(id(btn_Tab2_id6), LV_STATE_CHECKED);
-  # 19. Betta2Light  (Botón Tab1 id17)
+  # 20. Betta2Light  (Botón Tab1 id17)
   - platform: homeassistant
     id: betta2_enchufe
     name: betta2
@@ -462,7 +458,7 @@ switch:
       - lambda: lv_obj_add_state(id(btn_Tab1_id17), LV_STATE_CHECKED);
     on_turn_off:
       - lambda: lv_obj_clear_state(id(btn_Tab1_id17), LV_STATE_CHECKED);
-  # 20. Luz Techo  (Botón Tab1 id18)
+  # 21. Luz Techo  (Botón Tab1 id18)
   - platform: homeassistant
     id: techo_enchufe
     name: techo
@@ -471,7 +467,7 @@ switch:
       - lambda: lv_obj_add_state(id(btn_Tab1_id18), LV_STATE_CHECKED);
     on_turn_off:
       - lambda: lv_obj_clear_state(id(btn_Tab1_id18), LV_STATE_CHECKED);
-  # 21. Sunlus1  (Botón Tab2 id7)
+  # 22. Sunlus1  (Botón Tab2 id7)
   - platform: homeassistant
     id: sunlu_enchufe
     name: sunlu
@@ -481,7 +477,7 @@ switch:
     on_turn_off:
       - lambda: lv_obj_clear_state(id(btn_Tab2_id7), LV_STATE_CHECKED);
 
-  # 22. pixel  (Botón Tab2 id8)
+  # 23. pixel  (Botón Tab2 id8)
   - platform: homeassistant
     id: pixel_enchufe
     name: pixel
@@ -490,7 +486,7 @@ switch:
       - lambda: lv_obj_add_state(id(btn_Tab2_id8), LV_STATE_CHECKED);
     on_turn_off:
       - lambda: lv_obj_clear_state(id(btn_Tab2_id8), LV_STATE_CHECKED);
-  # 23. server  (Botón Tab2 id9)
+  # 24. server  (Botón Tab2 id9)
   - platform: homeassistant
     id: monitor_enchufe
     name: servermonitor
@@ -706,200 +702,197 @@ text_sensor:
 # Images
 ################################################################################
 image:
+  # Los iconos de 50x50 comparten resize/type/transparency via merge key (<<:)
+  # heredado de esta primera entrada, para no repetirlos ~28 veces.
   - file: "images/Icons/battery-charging.png"
     id: img_bat_charging
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: &icon_defaults 50x50
+    type: &icon_type RGB565
+    transparency: &icon_transparency alpha_channel
 
   - file: "images/Icons/battery-high.png"     # Consigue un icono de batería llena
     id: img_bat_100
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/battery-medium.png"   # Icono batería media
     id: img_bat_50
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/battery-outline.png"  # Icono batería baja
     id: img_bat_0
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
   - file: "images/Icons/clock.png" # Cambia la ruta si es necesario
     id: clock_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 # Icono HA Conectado (puedes usar el mismo para ambos y solo cambiar color)
   - file: "images/Icons/ha.png" # Asegúrate de tener este archivo
     id: img_ha_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   # Icono cuando hay internet (Wifi Custom)
   - file: "images/Icons/wifi-custom.png"
     id: img_wifi_on
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   # Icono cuando NO hay internet (Wifi Cancel)
   - file: "images/Icons/wifi-cancel-custom.png"
     id: img_wifi_off
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
-
-  - file: "images/homeassistant-logo.png"
-    id: ha_logo
-    resize: 800x480
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/air-conditioner-custom.png"
     id: ac_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/fish-custom.png"
     id: fish_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/television-ambient-light-custom.png"
     id: lr_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/lightbulb.png"
     id: lightbulb_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/air-humidifier-custom.png"
     id: humidifier_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/air-purifier-custom.png"
     id: purifier_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/clock-digital-custom.png"
     id: clock_icon_digital
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/hexagon-multiple-custom.png"
     id: hexagon_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/hvac-custom.png"
     id: hvac_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/theater-custom.png"
     id: theater_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/led-strip-variant-custom.png"
     id: led_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/remote-tv-custom.png"
     id: tv_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/water-pump-custom.png"
     id: pump_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/water-percent-custom.png"
     id: humedad_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/thermometer-custom.png"
     id: temperatura_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/pc.png"
     id: pc_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/lan.png"
     id: lan_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/3d.png"
     id: i3d_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/anycubic.png"
     id: anycubic_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
+  # Estos dos son 24x24 (botones de volumen, más pequeños), por eso no heredan *icon_defaults
   - file: "images/Icons/volumeDown.png"
     id: imgVolDown
     resize: 24x24
-    type: RGB565
-    transparency: alpha_channel
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/volumeUp.png"
     id: imgVolUp
     resize: 24x24
-    type: RGB565
-    transparency: alpha_channel
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/monitor.png"
     id: monitor_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
   - file: "images/Icons/pixel.png"
     id: pixel_icon
-    resize: 50x50
-    type: RGB565
-    transparency: alpha_channel
+    resize: *icon_defaults
+    type: *icon_type
+    transparency: *icon_transparency
 
-    
+
 ################################################################################
 # Colors
 ################################################################################
@@ -948,12 +941,6 @@ color:
 ################################################################################
 
 font:
-# Tamaño MUY pequeño (para etiquetas debajo de iconos)
-  - file: "gfonts://Montserrat"
-    id: ui_font_10
-    size: 10
-    bpp: 4  # Suavizado de bordes (Antialiasing)
-
   # Tamaño pequeño/normal
   - file: "gfonts://Montserrat"
     id: ui_font_12
@@ -973,34 +960,7 @@ font:
     size: 48
     glyphs: "0123456789:AMP"
     bpp: 4
-  - file: "fonts/arial.ttf"
-    id: arial_98
-    size: 98
-  - file: "fonts/arial.ttf"
-    id: arial_96
-    size: 96
-  - file: "fonts/arial.ttf"
-    id: arial_134
-    size: 134
-  - file: "fonts/arial.ttf"
-    id: arial_128
-    size: 128
-  - file: "fonts/arial.ttf"
-    id: arial_48
-    size: 48
-  - file: "fonts/arial.ttf"
-    id: arial_36
-    size: 36
-  - file: "fonts/arial.ttf"
-    id: arial_24
-    size: 24
-  - file: "fonts/arial.ttf"
-    id: arial_12
-    size: 12
-  - file: "gfonts://Roboto"
-    id: roboto10
-    size: 10
-    bpp: 4
+
 
 ################################################################################
 # LVGL
@@ -1025,22 +985,22 @@ lvgl:
       radius: 16
       # IMPORTANTE: Intenta que este color sea IGUAL al fondo de tus iconos
       # Si tus iconos son gris oscuro, pon este bg_color igual.
-      bg_color: 2763306      # Gris Oscuro (0x2A2A2A)
+      bg_color: 0x2A2A2A     # Gris Oscuro
       bg_opa: 100%
-      
+
       border_width: 0        # Sin borde apagado
       shadow_width: 0        # Sin sombra apagado (se ve plano/limpio)
-      text_color: 15658734   # Blanco hueso
-      
+      text_color: 0xEEEEEE   # Blanco hueso
+
       # --- EFECTO AL PULSAR ---
       pressed:
-        bg_color: 3552822    # Un gris un pelín más claro al tocar
+        bg_color: 0x363636   # Un gris un pelín más claro al tocar
         transform_height: -2 # Pequeño rebote
 
       # --- ESTADO ENCENDIDO (AQUÍ ESTÁ EL TRUCO) ---
       checked:
         # Mantenemos el fondo gris para que no choque con tu icono
-        bg_color: 2763306    
+        bg_color: 0x2A2A2A
         
         # Agregamos borde y sombra Cyan para indicar "ON"
         border_width: 2
@@ -1135,8 +1095,8 @@ lvgl:
                 # --- FILA 2 (y: 130) ---  
                   - { button: { x: 60, y: 130, width: 90, height: 90, id: btn_Tab2_id5, widgets: [{image: {src: anycubic_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Anycubic", align: BOTTOM_MID}}], on_click: {then: [switch.toggle: anycubic_enchufe]} } }
                   - { button: { x: 200, y: 130, width: 90, height: 90, id: btn_Tab2_id6, widgets: [{image: {src: led_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Gabinete", align: BOTTOM_MID}}], on_click: {then: [switch.toggle: gabinete_enchufe]} } }
-                  - { button: { x: 340, y: 130, width: 90, height: 90, id: btn_Tab1_id12, widgets: [ {image: {src: pc_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "PC", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: pc_switch] } } }
-                  - { button: { x: 480, y: 130, width: 90, height: 90, id: btn_Tab1_id13, widgets: [ {image: {src: lan_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "PC LAN", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: pc_lan_switch] } } }
+                  - { button: { x: 340, y: 130, width: 90, height: 90, id: btn_Tab2_id10, widgets: [ {image: {src: pc_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "PC", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: pc_switch] } } }
+                  - { button: { x: 480, y: 130, width: 90, height: 90, id: btn_Tab2_id11, widgets: [ {image: {src: lan_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "PC LAN", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: pc_lan_switch] } } }
                   - { button: { x: 620, y: 130, width: 90, height: 90, id: btn_Tab2_id7, widgets: [ {image: {src: humidifier_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Sunlu", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: sunlu_enchufe] } } }
                 # --- FILA 3 (y: 240) ---  
                   - { button: { x: 270, y: 240, width: 90, height: 90, id: btn_Tab2_id8, widgets: [{image: {src: pixel_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Pixel", align: BOTTOM_MID}}], on_click: {then: [switch.toggle: pixel_enchufe]} } }
