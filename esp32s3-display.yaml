@@ -3,6 +3,7 @@
 # Substitution Variables
 ################################################################################
 substitutions:
+  frigate_url: "http://192.168.2.156:5000"
   device_internal_name: espdisplay7
   device_wifi_name: esphome-19
   device_friendly_name: EspDisplay7
@@ -13,6 +14,11 @@ substitutions:
 # Globals
 ################################################################################
 globals: ##to set default reboot behavior
+  # Siguiente cámara a refrescar en la página Cámaras (round-robin)
+  - id: cam_rr
+    type: int
+    restore_value: no
+    initial_value: '0'
   - id: wifi_connection
     type: bool
     restore_value: no
@@ -23,6 +29,13 @@ globals: ##to set default reboot behavior
     restore_value: yes
     initial_value: "20000"
 
+  # --- Opciones de la página Ajustes (se recuerdan tras reiniciar) ---
+  - {id: opt_always_on, type: bool, restore_value: yes, initial_value: "false"}    # pantalla siempre encendida
+  - {id: opt_auto_home, type: bool, restore_value: yes, initial_value: "true"}     # volver a Eduardo Room al apagarse
+  - {id: opt_clock_idle, type: bool, restore_value: yes, initial_value: "false"}   # reloj en reposo en vez de negro
+  - {id: opt_alerts, type: bool, restore_value: yes, initial_value: "true"}        # popup de persona
+  - {id: opt_dnd, type: bool, restore_value: yes, initial_value: "false"}          # no molestar 23:00-07:00
+
 ################################################################################
 # Board Configuration
 ################################################################################
@@ -30,6 +43,8 @@ esphome:
   name: ${device_internal_name}
   friendly_name: ${device_friendly_name}
   min_version: 2025.7.2
+  includes:
+    - dashboard_helpers.h   # card_set / card_bri para pintar las tarjetas
   platformio_options:
     build_flags: "-DBOARD_HAS_PSRAM"
     board_build.arduino.memory_type: qio_opi
@@ -44,7 +59,39 @@ esphome:
           lv_disp_trig_activity(id(screen).get_disp());
           // Ocultar cuadro negro inicial
           lv_obj_add_flag(id(blackout_screen), LV_OBJ_FLAG_HIDDEN);
+          // ui_font_16 (con acentos) usa los símbolos de LVGL de montserrat_16 como respaldo,
+          // así las pestañas pueden llevar icono + "Cámaras"
+          const_cast<lv_font_t *>(id(ui_font_16)->get_lv_font())->fallback = &lv_font_montserrat_16;
+          lv_obj_report_style_change(nullptr);
+          // Ajustes: los interruptores muestran las opciones guardadas
+          if (id(opt_always_on)) lv_obj_add_state(id(sw_always_on), LV_STATE_CHECKED);
+          if (id(opt_auto_home)) lv_obj_add_state(id(sw_auto_home), LV_STATE_CHECKED);
+          if (id(opt_clock_idle)) lv_obj_add_state(id(sw_clock_idle), LV_STATE_CHECKED);
+          if (id(opt_alerts)) lv_obj_add_state(id(sw_alerts), LV_STATE_CHECKED);
+          if (id(opt_dnd)) lv_obj_add_state(id(sw_dnd), LV_STATE_CHECKED);
+          // Cambio de pestaña instantáneo: el S3 no alcanza para animar el arrastre
+          // de páginas (se ve cortado), así que se desactiva el scroll del tabview y
+          // el swipe izquierda/derecha cambia de pestaña sin animación.
+          lv_obj_t *cont = lv_tabview_get_content(id(paginador));
+          lv_obj_remove_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
+          for (uint32_t i = 0; i < lv_obj_get_child_count(cont); i++)
+            lv_obj_remove_flag(lv_obj_get_child(cont, i), LV_OBJ_FLAG_SCROLLABLE);
+          lv_indev_add_event_cb(lv_indev_get_next(nullptr), [](lv_event_t *e) {
+            if (!lv_obj_has_flag(id(blackout_screen), LV_OBJ_FLAG_HIDDEN)) return;  // pantalla apagada
+            if (!lv_obj_has_flag(id(cam_popup), LV_OBJ_FLAG_HIDDEN)) return;        // cámara en grande abierta
+            lv_obj_t *tv = id(paginador);
+            int32_t idx = lv_tabview_get_tab_active(tv);
+            lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
+            if (dir == LV_DIR_LEFT) idx++;
+            else if (dir == LV_DIR_RIGHT) idx--;
+            else return;
+            // Al soltar no debe contar como toque: si el swipe empezó sobre una tarjeta no la prende/apaga
+            lv_indev_wait_release(lv_indev_active());
+            if (idx < 0 || idx >= (int32_t) lv_tabview_get_tab_count(tv)) return;
+            lv_tabview_set_active(tv, idx, LV_ANIM_OFF);
+          }, LV_EVENT_GESTURE, nullptr);
       - script.execute: screen_timer
+      - script.execute: update_clock
 
 psram:
   mode: octal
@@ -69,6 +116,13 @@ esp32:
       # -----------------------
       CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
       CONFIG_SPIRAM_RODATA: "y"
+      # --- MEMORIA: malloc() también usa la PSRAM ---
+      # Los bloques > 4KB (decodificador JPEG de cada cámara, etc.) van a PSRAM y la
+      # RAM interna queda para WiFi/DMA. Sin esto, la 3ª cámara agotaba la RAM interna.
+      CONFIG_SPIRAM_USE_CAPS_ALLOC: n
+      CONFIG_SPIRAM_USE_MALLOC: y
+      CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "4096"
+      CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL: "32768"
       CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
       CONFIG_COMPILER_OPTIMIZATION_PERF: "y"
       # --- ESTABILIDAD WIFI CRÍTICA ---
@@ -185,6 +239,9 @@ wifi:
   ap:
     password: !secret web_server_password
 
+debug:
+  update_interval: 10s
+
 captive_portal:
 
 ################################################################################
@@ -226,278 +283,44 @@ switch:
       inverted: false
     restore_mode: ALWAYS_ON
 
-  # ================= TAB 1 =================
+  # Estos switches solo sirven para hacer toggle desde la pantalla.
+  # El aspecto de cada tarjeta (encendido / apagado / no disponible) lo pinta
+  # el text_sensor st_* correspondiente (ver Text Sensors) con card_set().
 
-  # 1. A/C (Botón id0)
-  - platform: homeassistant
-    id: mabe_fan
-    name: ac
-    entity_id: fan.mabe
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id0), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id0), LV_STATE_CHECKED);
+  # ================= EDUARDO ROOM =================
+  - {platform: homeassistant, id: mabe_fan, name: ac, entity_id: fan.mabe}                                      # btn_Tab1_id0
+  - {platform: homeassistant, id: pecera_enchufe, name: pecera, entity_id: switch.mini_smart_plug_3_enchufe_1}  # btn_Tab1_id1
+  - {platform: homeassistant, id: luz_cuarto, name: luzRoom, entity_id: switch.luz_cuarto_interruptor}         # btn_Tab1_id2
+  - {platform: homeassistant, id: tv_xiaomi, name: xiaomi, entity_id: remote.xiaomi}                           # btn_Tab1_id3
+  - {platform: homeassistant, id: clock_led, name: reloj, entity_id: light.awtrix_e159dc_matrix}               # btn_Tab1_id4
+  - {platform: homeassistant, id: tv_ambilight, name: ambilight, entity_id: light.rgbic_tv_backlight_2}        # btn_Tab1_id5
+  - {platform: homeassistant, id: home_theather, name: theather, entity_id: switch.home_theather}              # btn_Tab1_id6
+  - {platform: homeassistant, id: aquarium_pump, name: fish_pump, entity_id: switch.waterpump_enchufe}         # btn_Tab1_id7
+  - {platform: homeassistant, id: led_barras, name: led_bar, entity_id: light.wled}                            # btn_Tab1_id8
+  - {platform: homeassistant, id: ducto, name: ducto_enchufe, entity_id: switch.homeassistantpi_enchufe}       # btn_Tab1_id9
+  - {platform: homeassistant, id: smart_humidifier, name: humidifier, entity_id: humidifier.smart_humidifier}  # btn_Tab1_id10
+  - {platform: homeassistant, id: air_purifier, name: smar_purifier, entity_id: switch.air_purifier_power_switch} # btn_Tab1_id11
+  - {platform: homeassistant, id: homeUp, name: Up, entity_id: switch.home_theather_up}                        # btn_Tab1_id14 (volumen +)
+  - {platform: homeassistant, id: homeDown, name: Down, entity_id: switch.home_theather_down}                  # btn_Tab1_id15 (volumen -)
+  - {platform: homeassistant, id: mexico_luz, name: mexico, entity_id: light.mexico}                           # btn_Tab1_id17
+  - {platform: homeassistant, id: techo_enchufe, name: techo, entity_id: light.luz_techo}                      # btn_Tab1_id18
 
-  # 2. Pecera (Botón id1)
-  - platform: homeassistant
-    id: pecera_enchufe
-    name: pecera
-    entity_id: switch.pecera_enchufe_1
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id1), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id1), LV_STATE_CHECKED);
-
-  # 3. Luz Cuarto (Botón id2)
-  - platform: homeassistant
-    id: luz_cuarto
-    name: luzRoom
-    entity_id: switch.luz_cuarto_interruptor
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id2), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id2), LV_STATE_CHECKED);
-
-  # 4. Xiaomi TV (Botón id3)
-  - platform: homeassistant
-    id: tv_xiaomi
-    name: xiaomi
-    entity_id: remote.xiaomi
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id3), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id3), LV_STATE_CHECKED);
-
-  # 5. Reloj Awtrix (Botón id4)
-  - platform: homeassistant
-    id: clock_led
-    name: reloj
-    entity_id: light.awtrix_e159dc_matrix
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id4), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id4), LV_STATE_CHECKED);
-
-  # 6. Ambilight (Botón id5)
-  - platform: homeassistant
-    id: tv_ambilight
-    name: ambilight
-    entity_id: light.rgbic_tv_backlight_2
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id5), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id5), LV_STATE_CHECKED);
-
-  # 7. Home Theater (Botón id6)
-  - platform: homeassistant
-    id: home_theather
-    name: theather
-    entity_id: switch.home_theather
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id6), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id6), LV_STATE_CHECKED);
-
-  # 8. Fish Pump (Botón id7)
-  - platform: homeassistant
-    id: aquarium_pump
-    name: fish_pump
-    entity_id: switch.waterpump_enchufe
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id7), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id7), LV_STATE_CHECKED);
-
-  # 9. Led Bar (Botón id8)
-  - platform: homeassistant
-    id: led_barras
-    name: led_bar
-    entity_id: light.wled
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id8), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id8), LV_STATE_CHECKED);
-
-  # 10. Ducto (Botón id9)
-  - platform: homeassistant
-    id: ducto
-    name: ducto_enchufe
-    entity_id: switch.homeassistantpi_enchufe
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id9), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id9), LV_STATE_CHECKED);
-
-  # 11. Humidifier (Botón id10)
-  - platform: homeassistant
-    id: smart_humidifier
-    name: humidifier
-    entity_id: humidifier.smart_humidifier
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id10), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id10), LV_STATE_CHECKED);
-
-  # 12. Air Purifier (Botón id11)
-  - platform: homeassistant
-    id: air_purifier
-    name: smar_purifier
-    entity_id: switch.air_purifier_power_switch
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id11), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id11), LV_STATE_CHECKED);
-  # 12.1. PC (Botón id12)
-  - platform: homeassistant
-    id: pc_switch
-    name: pc
-    entity_id: switch.pcgaming_pc_gaming_outlet
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab2_id10), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab2_id10), LV_STATE_CHECKED);
-  # 12.2. PC LAN (Botón id13)
-  - platform: homeassistant
-    id: pc_lan_switch
-    name: pc_lan
-    entity_id: switch.encender_pc
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab2_id11), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab2_id11), LV_STATE_CHECKED);
-    # 12.3. VolumeUp (Botón id14)
-  - platform: homeassistant
-    id: homeUp
-    name: Up
-    entity_id: switch.home_theather_up
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id14), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id14), LV_STATE_CHECKED);
-      # 12.4. VolumeDown (Botón id15)
-  - platform: homeassistant
-    id: homeDown
-    name: Down
-    entity_id: switch.home_theather_down
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id15), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id15), LV_STATE_CHECKED);
-
-  # ================= TAB 2 =================
-
-  # 13. Hex Led (Botón Tab2 id0)
-  - platform: homeassistant
-    id: hex_led
-    name: hex
-    entity_id: light.hexagon
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab2_id0), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab2_id0), LV_STATE_CHECKED);
-  # 14. BettaPump  (Botón Tab2 id1)
-  - platform: homeassistant
-    id: bettapump_enchufe
-    name: bettapump
-    entity_id: switch.mini_smart_plug_enchufe_1
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab2_id1), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab2_id1), LV_STATE_CHECKED);
-  # 15. BettaLight  (Botón Tab2 id2)
-  - platform: homeassistant
-    id: BettaLight_enchufe
-    name: BettaLight
-    entity_id: switch.mini_smart_plug_2_enchufe_1
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab2_id2), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab2_id2), LV_STATE_CHECKED);
-  # 16. Aquila  (Botón Tab2 id3)
-  - platform: homeassistant
-    id: aquila_enchufe
-    name: aquila
-    entity_id: switch.aquila_enchufe
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab2_id3), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab2_id3), LV_STATE_CHECKED);
-  # 17. CR10S  (Botón Tab2 id4)
-  - platform: homeassistant
-    id: cr10s_enchufe
-    name: cr10s
-    entity_id: switch.cr10s_office_equipment_outlet
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab2_id4), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab2_id4), LV_STATE_CHECKED);
-  # 18. Anycubic  (Botón Tab2 id5)
-  - platform: homeassistant
-    id: anycubic_enchufe
-    name: anycubic
-    entity_id: switch.resina_enchufe_1
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab2_id5), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab2_id5), LV_STATE_CHECKED);
-  # 19. Gabinete  (Botón Tab2 id6)
-  - platform: homeassistant
-    id: gabinete_enchufe
-    name: gabinete
-    entity_id: light.gabinete
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab2_id6), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab2_id6), LV_STATE_CHECKED);
-  # 20. Betta2Light  (Botón Tab1 id17)
-  - platform: homeassistant
-    id: betta2_enchufe
-    name: betta2
-    entity_id: switch.mini_smart_plug_3_enchufe_1
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id17), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id17), LV_STATE_CHECKED);
-  # 21. Luz Techo  (Botón Tab1 id18)
-  - platform: homeassistant
-    id: techo_enchufe
-    name: techo
-    entity_id: light.luz_techo
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab1_id18), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab1_id18), LV_STATE_CHECKED);
-  # 22. Sunlus1  (Botón Tab2 id7)
-  - platform: homeassistant
-    id: sunlu_enchufe
-    name: sunlu
-    entity_id: switch.sunlus1_encendido_secador
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab2_id7), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab2_id7), LV_STATE_CHECKED);
-
-  # 23. pixel  (Botón Tab2 id8)
-  - platform: homeassistant
-    id: pixel_enchufe
-    name: pixel
-    entity_id: switch.gaming_pixel_light_power_switch
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab2_id8), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab2_id8), LV_STATE_CHECKED);
-  # 24. server  (Botón Tab2 id9)
-  - platform: homeassistant
-    id: monitor_enchufe
-    name: servermonitor
-    entity_id: light.server_monitor_brillo_pantalla
-    on_turn_on:
-      - lambda: lv_obj_add_state(id(btn_Tab2_id9), LV_STATE_CHECKED);
-    on_turn_off:
-      - lambda: lv_obj_clear_state(id(btn_Tab2_id9), LV_STATE_CHECKED);
-
-      
-#Entidades         
+  # ================= 3D ROOM =================
+  - {platform: homeassistant, id: hex_led, name: hex, entity_id: light.hexagon}                                # btn_Tab2_id0
+  - {platform: homeassistant, id: bettapump_enchufe, name: bettapump, entity_id: switch.mini_smart_plug_enchufe_1}   # btn_Tab2_id1
+  - {platform: homeassistant, id: BettaLight_enchufe, name: BettaLight, entity_id: switch.mini_smart_plug_2_enchufe_1} # btn_Tab2_id2
+  - {platform: homeassistant, id: aquila_enchufe, name: aquila, entity_id: switch.aquila_enchufe}              # btn_Tab2_id3
+  - {platform: homeassistant, id: cr10s_enchufe, name: cr10s, entity_id: switch.cr10s_office_equipment_outlet} # btn_Tab2_id4
+  - {platform: homeassistant, id: anycubic_enchufe, name: anycubic, entity_id: switch.resina_enchufe_1}        # btn_Tab2_id5
+  - {platform: homeassistant, id: gabinete_enchufe, name: gabinete, entity_id: light.gabinete}                 # btn_Tab2_id6
+  - {platform: homeassistant, id: sunlu_enchufe, name: sunlu, entity_id: switch.sunlus1_encendido_secador}     # btn_Tab2_id7
+  - {platform: homeassistant, id: pixel_enchufe, name: pixel, entity_id: switch.gaming_pixel_light_power_switch} # btn_Tab2_id8
+  - {platform: homeassistant, id: monitor_enchufe, name: servermonitor, entity_id: light.server_monitor_brillo_pantalla} # btn_Tab2_id9
+  - {platform: homeassistant, id: pc_switch, name: pc, entity_id: switch.pcgaming_pc_gaming_outlet}            # btn_Tab2_id10
+  - {platform: homeassistant, id: pc_lan_switch, name: pc_lan, entity_id: switch.encender_pc}                  # btn_Tab2_id11
+  - {platform: homeassistant, id: airwick_enchufe, name: airwick, entity_id: switch.pecera_enchufe_1}          # btn_Tab2_id12
+  - {platform: homeassistant, id: ac_3d, name: ac_3d, entity_id: switch.air_conditioner}                       # btn_Tab2_id13
+  - {platform: homeassistant, id: holo_luz, name: holograma, entity_id: light.ventilador_holografico}          # btn_Tab2_id14
 
 
 ################################################################################
@@ -506,36 +329,203 @@ switch:
 time:
   - platform: homeassistant
     id: esptime
+    on_time_sync:
+      then:
+        - script.execute: update_clock
     on_time:
       - seconds: 0 # Se ejecuta solo cuando el segundo es exactamente 0 (cada minuto)
         then:
-          - lvgl.label.update:
-              id: time_hour
-              text: !lambda |-
-                return id(esptime).now().strftime("%H:%M");
+          - script.execute: update_clock
+
+################################################################################
+# Cámaras (Frigate): snapshots por HTTP, sin autenticación
+################################################################################
+http_request:
+  verify_ssl: false
+  timeout: 5s
+
+# 5 miniaturas (página Cámaras) + 1 grande (popup / alerta de persona).
+# Se descargan solo cuando se ven (ver interval: abajo), nunca solas.
+online_image:
+  - {id: cam_img_1, url: "${frigate_url}/api/dashcam/latest.jpg?height=140", format: JPEG, type: RGB565, update_interval: never, buffer_size: 32768, on_download_finished: {then: [lvgl.image.update: {id: cam_w1, src: cam_img_1}]}}
+  - {id: cam_img_2, url: "${frigate_url}/api/wyze_16/latest.jpg?height=140", format: JPEG, type: RGB565, update_interval: never, buffer_size: 32768, on_download_finished: {then: [lvgl.image.update: {id: cam_w2, src: cam_img_2}]}}
+  - {id: cam_img_3, url: "${frigate_url}/api/wyze_150/latest.jpg?height=140", format: JPEG, type: RGB565, update_interval: never, buffer_size: 32768, on_download_finished: {then: [lvgl.image.update: {id: cam_w3, src: cam_img_3}]}}
+  - {id: cam_img_4, url: "${frigate_url}/api/wyze_pan/latest.jpg?height=140", format: JPEG, type: RGB565, update_interval: never, buffer_size: 32768, on_download_finished: {then: [lvgl.image.update: {id: cam_w4, src: cam_img_4}]}}
+  - {id: cam_img_5, url: "${frigate_url}/api/dvr1/latest.jpg?height=140", format: JPEG, type: RGB565, update_interval: never, buffer_size: 32768, on_download_finished: {then: [lvgl.image.update: {id: cam_w5, src: cam_img_5}]}}
+  - id: cam_big
+    url: "${frigate_url}/api/dashcam/latest.jpg?height=360"
+    format: JPEG
+    type: RGB565
+    update_interval: never
+    buffer_size: 65536
+    on_download_finished:
+      then:
+        - lvgl.image.update: {id: cam_popup_img, src: cam_big}
+
+interval:
+  - interval: 5s
+    then:
+      - lambda: |-
+          if (lv_tabview_get_tab_active(id(paginador)) != 3) return;
+          if (!lv_obj_has_flag(id(blackout_screen), LV_OBJ_FLAG_HIDDEN)) return;
+          char buf[200];
+          float rssi = id(${device_internal_name}_wifi_signal_sensor).state;
+          snprintf(buf, sizeof(buf),
+                   "IP: %s\nWiFi: %s (%d dBm)\nEncendido: %s\nMemoria libre: %d KB\nESPHome %s",
+                   id(${device_internal_name}_ip_address).state.c_str(),
+                   id(${device_internal_name}_connected_ssid).state.c_str(),
+                   std::isnan(rssi) ? 0 : (int) rssi,
+                   id(${device_internal_name}_uptime_human).state.c_str(),
+                   std::isnan(id(heap_free).state) ? 0 : (int) (id(heap_free).state / 1024),
+                   ESPHOME_VERSION);
+          lv_label_set_text(id(sys_info), buf);
+
+  # Cada 2 s: refresca la cámara grande si está abierta, o una miniatura (round-robin,
+  # cada una cada ~10 s) si la página Cámaras está visible. Pantalla apagada = nada.
+  - interval: 2s
+    then:
+      - lambda: |-
+          if (!lv_obj_has_flag(id(blackout_screen), LV_OBJ_FLAG_HIDDEN)) return;
+          if (!lv_obj_has_flag(id(cam_popup), LV_OBJ_FLAG_HIDDEN)) {
+            id(cam_big)->update();
+            return;
+          }
+          if (lv_tabview_get_tab_active(id(paginador)) != 2) return;
+          switch (id(cam_rr)) {
+            case 0: id(cam_img_1)->update(); break;
+            case 1: id(cam_img_2)->update(); break;
+            case 2: id(cam_img_3)->update(); break;
+            case 3: id(cam_img_4)->update(); break;
+            case 4: id(cam_img_5)->update(); break;
+          }
+          id(cam_rr) = (id(cam_rr) + 1) % 5;
+
+# Detección de persona de Frigate (vía HA): abre la cámara en grande con el recuadro
+# y marca la miniatura con un punto rojo mientras dure.
+binary_sensor:
+  - platform: homeassistant
+    id: person_dashcam
+    entity_id: binary_sensor.3d_room_cam4k_person_occupancy
+    internal: true
+    on_press:
+      - if:
+          condition:
+            lambda: 'return alerts_allowed();'
+          then:
+            - script.execute: {id: show_cam, cam: dashcam, title: "Persona detectada · Cam4K", alert: true}
+    on_state:
+      - lambda: 'if (x) lv_obj_clear_flag(id(cam_dot_1), LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(id(cam_dot_1), LV_OBJ_FLAG_HIDDEN);'
+  - platform: homeassistant
+    id: person_wyze_16
+    entity_id: binary_sensor.3d_room_3dcam_person_occupancy
+    internal: true
+    on_press:
+      - if:
+          condition:
+            lambda: 'return alerts_allowed();'
+          then:
+            - script.execute: {id: show_cam, cam: wyze_16, title: "Persona detectada · 3D Cam", alert: true}
+    on_state:
+      - lambda: 'if (x) lv_obj_clear_flag(id(cam_dot_2), LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(id(cam_dot_2), LV_OBJ_FLAG_HIDDEN);'
+  - platform: homeassistant
+    id: person_wyze_150
+    entity_id: binary_sensor.garage_garagecam_person_occupancy
+    internal: true
+    on_press:
+      - if:
+          condition:
+            lambda: 'return alerts_allowed();'
+          then:
+            - script.execute: {id: show_cam, cam: wyze_150, title: "Persona detectada · Garage", alert: true}
+    on_state:
+      - lambda: 'if (x) lv_obj_clear_flag(id(cam_dot_3), LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(id(cam_dot_3), LV_OBJ_FLAG_HIDDEN);'
 
 script:
+  # Reloj y fecha de la barra superior
+  - id: update_clock
+    then:
+      - lambda: |-
+          auto t = id(esptime).now();
+          if (!t.is_valid()) return;
+          static const char *dias[] = {"Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"};
+          static const char *meses[] = {"ene", "feb", "mar", "abr", "may", "jun",
+                                        "jul", "ago", "sep", "oct", "nov", "dic"};
+          lv_label_set_text(id(time_hour), t.strftime("%H:%M").c_str());
+          char buf[24];
+          snprintf(buf, sizeof(buf), "%s %d %s", dias[t.day_of_week - 1], t.day_of_month, meses[t.month - 1]);
+          lv_label_set_text(id(date_label), buf);
+          // Reloj en reposo: misma hora/fecha; se desplaza cada minuto para no marcar la pantalla
+          lv_label_set_text(id(idle_time), t.strftime("%H:%M").c_str());
+          lv_label_set_text(id(idle_date), buf);
+          lv_obj_align(id(idle_clock), LV_ALIGN_CENTER, (int) (t.minute % 7) * 12 - 36, (int) (t.minute % 5) * 14 - 28);
+
   - id: screen_timer
     mode: restart
     then:
       # --- 1. DESPERTAR ---
       - switch.turn_on: lcdbacklight
-      
+
       # El escudo táctil: Esperamos 300 milisegundos para que retires el dedo
-      - delay: 300ms 
-      
+      - delay: 300ms
+
       # Ahora sí, ocultamos la capa negra y revelamos el dashboard
       - lambda: 'lv_obj_add_flag(id(blackout_screen), LV_OBJ_FLAG_HIDDEN);'
-      
+
       - delay: !lambda return id(screen_timeout_ms);
-      
+      # "Siempre encendida": no se duerme hasta que se desactive
+      - wait_until:
+          condition:
+            lambda: 'return !id(opt_always_on);'
+
       # --- 2. DORMIR ---
-      - switch.turn_off: lcdbacklight
-      - lambda: 'lv_obj_clear_flag(id(blackout_screen), LV_OBJ_FLAG_HIDDEN);'
+      # Con "Reloj en reposo" la luz queda encendida y la capa negra muestra el reloj
+      - if:
+          condition:
+            lambda: 'return !id(opt_clock_idle);'
+          then:
+            - switch.turn_off: lcdbacklight
+      - lambda: |-
+          if (id(opt_clock_idle)) lv_obj_clear_flag(id(idle_clock), LV_OBJ_FLAG_HIDDEN);
+          else lv_obj_add_flag(id(idle_clock), LV_OBJ_FLAG_HIDDEN);
+          lv_obj_clear_flag(id(blackout_screen), LV_OBJ_FLAG_HIDDEN);
+          lv_obj_add_flag(id(cam_popup), LV_OBJ_FLAG_HIDDEN);
+          if (id(opt_auto_home)) lv_tabview_set_active(id(paginador), 0, LV_ANIM_OFF);
+
+  # Abre una cámara en grande. alert=true: alerta de persona (barra roja, recuadro
+  # de detección, despierta la pantalla y se cierra sola a los 30 s).
+  - id: show_cam
+    mode: restart
+    parameters:
+      cam: string
+      title: string
+      alert: bool
+    then:
+      - lambda: |-
+          lv_label_set_text(id(cam_popup_title), title.c_str());
+          lv_obj_set_style_bg_color(id(cam_popup_bar), lv_color_hex(alert ? 0xE5484D : 0x1A1F27), LV_PART_MAIN);
+          lv_obj_clear_flag(id(cam_popup), LV_OBJ_FLAG_HIDDEN);
+      - online_image.set_url:
+          id: cam_big
+          url: !lambda 'return std::string("${frigate_url}/api/") + cam + "/latest.jpg?height=360" + (alert ? "&bbox=1" : "");'
+      - if:
+          condition:
+            lambda: 'return alert;'
+          then:
+            - script.execute: screen_timer
+            - delay: 15s
+            - script.execute: screen_timer   # mantiene la pantalla encendida durante la alerta
+            - delay: 15s
+            - lambda: 'lv_obj_add_flag(id(cam_popup), LV_OBJ_FLAG_HIDDEN);'
 ################################################################################
 # Sensors
 ################################################################################
 sensor:
+  # Memoria interna libre (tarjeta Sistema en Ajustes)
+  - platform: debug
+    free:
+      id: heap_free
+      internal: true
+
   - platform: adc
     pin: 6
     name: "Battery Voltage"
@@ -626,6 +616,7 @@ sensor:
                 (minutes ? to_string(minutes) + "m " : "") +
                 (to_string(seconds) + "s")
               ).c_str();
+  # --- Eduardo Room: barra superior (entero) + tarjeta A/C (1 decimal) ---
   - platform: homeassistant
     id: govee_temp
     entity_id: sensor.wifi_thermometer_temperature
@@ -634,9 +625,19 @@ sensor:
       - throttle: 30s
     on_value:
       then:
-        - lvgl.label.update:
-            id: temp_val
-            text: !lambda return (to_string((int)x) + "°").c_str();
+        - lambda: |-
+            char buf[12];
+            if (std::isnan(x)) {  // sensor unavailable en HA
+              lv_label_set_text(id(temp_val), "--°");
+              lv_label_set_text(id(ac1_temp), "--°");
+              return;
+            }
+            snprintf(buf, sizeof(buf), "%d°", (int) x);
+            lv_label_set_text(id(temp_val), buf);
+            lv_obj_set_style_text_color(id(temp_val), temp_color(x), LV_PART_MAIN);
+            snprintf(buf, sizeof(buf), "%.1f°", x);
+            lv_label_set_text(id(ac1_temp), buf);
+            lv_obj_set_style_text_color(id(ac1_temp), temp_color(x), LV_PART_MAIN);
 
   - platform: homeassistant
     id: govee_hum
@@ -646,33 +647,88 @@ sensor:
       - throttle: 35s
     on_value:
       then:
-        - lvgl.label.update:
-            id: hum_val
-            text: !lambda return (to_string((int)x) + "%").c_str();
+        - lambda: |-
+            char buf[20];
+            if (std::isnan(x)) {  // sensor unavailable en HA
+              lv_label_set_text(id(hum_val), "--%");
+              lv_label_set_text(id(ac1_hum), "Humedad --%");
+              return;
+            }
+            snprintf(buf, sizeof(buf), "%d%%", (int) x);
+            lv_label_set_text(id(hum_val), buf);
+            snprintf(buf, sizeof(buf), "Humedad %d%%", (int) x);
+            lv_label_set_text(id(ac1_hum), buf);
 
+  # --- 3D Room: barra superior + tarjeta A/C 3D ---
   - platform: homeassistant
     id: govee_temp_3d
-    entity_id: sensor.thermo_hygrometerrom_temperature
+    entity_id: sensor.thermo_hygrometer3d_temperature
     internal: true
     filters:
       - throttle: 40s
     on_value:
       then:
-        - lvgl.label.update:
-            id: temp_val_3d
-            text: !lambda return (to_string((int)x) + "°").c_str();
+        - lambda: |-
+            char buf[12];
+            if (std::isnan(x)) {  // sensor unavailable en HA
+              lv_label_set_text(id(temp_val_3d), "--°");
+              lv_label_set_text(id(ac3d_temp), "--°");
+              return;
+            }
+            snprintf(buf, sizeof(buf), "%d°", (int) x);
+            lv_label_set_text(id(temp_val_3d), buf);
+            lv_obj_set_style_text_color(id(temp_val_3d), temp_color(x), LV_PART_MAIN);
+            snprintf(buf, sizeof(buf), "%.1f°", x);
+            lv_label_set_text(id(ac3d_temp), buf);
+            lv_obj_set_style_text_color(id(ac3d_temp), temp_color(x), LV_PART_MAIN);
 
   - platform: homeassistant
     id: govee_hum_3d
-    entity_id: sensor.thermo_hygrometerrom_humidity
+    entity_id: sensor.thermo_hygrometer3d_humidity
     internal: true
     filters:
       - throttle: 45s
     on_value:
       then:
-        - lvgl.label.update:
-            id: hum_val_3d
-            text: !lambda return (to_string((int)x) + "%").c_str();
+        - lambda: |-
+            char buf[20];
+            if (std::isnan(x)) {  // sensor unavailable en HA
+              lv_label_set_text(id(hum_val_3d), "--%");
+              lv_label_set_text(id(ac3d_hum), "Humedad --%");
+              return;
+            }
+            snprintf(buf, sizeof(buf), "%d%%", (int) x);
+            lv_label_set_text(id(hum_val_3d), buf);
+            snprintf(buf, sizeof(buf), "Humedad %d%%", (int) x);
+            lv_label_set_text(id(ac3d_hum), buf);
+
+  # --- Clima exterior (barra superior) ---
+  - platform: homeassistant
+    id: weather_temp
+    entity_id: weather.forecast_casa
+    attribute: temperature
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            char buf[12];
+            if (std::isnan(x)) snprintf(buf, sizeof(buf), "--°");
+            else snprintf(buf, sizeof(buf), "%.1f°", x);
+            lv_label_set_text(id(weather_temp_lbl), buf);
+            if (!std::isnan(x)) lv_obj_set_style_text_color(id(weather_temp_lbl), temp_color(x), LV_PART_MAIN);
+
+  - platform: homeassistant
+    id: weather_hum
+    entity_id: weather.forecast_casa
+    attribute: humidity
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            char buf[12];
+            if (std::isnan(x)) snprintf(buf, sizeof(buf), "--%%");
+            else snprintf(buf, sizeof(buf), "%d%%", (int) x);
+            lv_label_set_text(id(weather_hum_lbl), buf);
 
 ################################################################################
 # Text Sensors
@@ -698,70 +754,129 @@ text_sensor:
     name: RTC
     id: label_clock
 
+  # --- Clima exterior: condición traducida ---
+  - platform: homeassistant
+    id: weather_cond
+    entity_id: weather.forecast_casa
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            const char *txt = "Exterior";
+            if (x == "sunny") txt = "Soleado";
+            else if (x == "clear-night") txt = "Despejado";
+            else if (x == "partlycloudy") txt = "Parcial nublado";
+            else if (x == "cloudy") txt = "Nublado";
+            else if (x == "rainy") txt = "Lluvia";
+            else if (x == "pouring") txt = "Lluvia fuerte";
+            else if (x == "lightning" || x == "lightning-rainy") txt = "Tormenta";
+            else if (x == "fog") txt = "Niebla";
+            else if (x == "windy" || x == "windy-variant") txt = "Viento";
+            lv_label_set_text(id(weather_cond_lbl), txt);
+
+  # --- Estado de cada tarjeta (on / off / unavailable) ---
+  # Eduardo Room
+  - {platform: homeassistant, id: st_Tab1_id0, entity_id: fan.mabe, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id0), id(lbl_Tab1_id0), x, ACC_AC); lv_obj_set_style_opa(id(ac1_bg), x == "on" ? LV_OPA_40 : 38, LV_PART_MAIN);']}}
+  - {platform: homeassistant, id: st_Tab1_id1, entity_id: switch.mini_smart_plug_3_enchufe_1, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id1), id(lbl_Tab1_id1), x, ACC_WATER);']}}
+  - {platform: homeassistant, id: st_Tab1_id2, entity_id: switch.luz_cuarto_interruptor, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id2), id(lbl_Tab1_id2), x, ACC_LIGHT);']}}
+  - {platform: homeassistant, id: st_Tab1_id3, entity_id: remote.xiaomi, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id3), id(lbl_Tab1_id3), x, ACC_MEDIA);']}}
+  - {platform: homeassistant, id: st_Tab1_id4, entity_id: light.awtrix_e159dc_matrix, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id4), id(lbl_Tab1_id4), x, ACC_LIGHT, id(bar_Tab1_id4));']}}
+  - {platform: homeassistant, id: st_Tab1_id5, entity_id: light.rgbic_tv_backlight_2, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id5), id(lbl_Tab1_id5), x, ACC_LIGHT, id(bar_Tab1_id5));']}}
+  - {platform: homeassistant, id: st_Tab1_id6, entity_id: switch.home_theather, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id6), id(lbl_Tab1_id6), x, ACC_MEDIA); lv_obj_set_style_opa(id(eq_bars), x == "on" ? LV_OPA_COVER : 90, LV_PART_MAIN);']}}
+  - {platform: homeassistant, id: st_Tab1_id7, entity_id: switch.waterpump_enchufe, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id7), id(lbl_Tab1_id7), x, ACC_WATER);']}}
+  - {platform: homeassistant, id: st_Tab1_id8, entity_id: light.wled, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id8), id(lbl_Tab1_id8), x, ACC_LIGHT, id(bar_Tab1_id8));']}}
+  - {platform: homeassistant, id: st_Tab1_id9, entity_id: switch.homeassistantpi_enchufe, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id9), id(lbl_Tab1_id9), x, ACC_AIR);']}}
+  - {platform: homeassistant, id: st_Tab1_id10, entity_id: humidifier.smart_humidifier, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id10), id(lbl_Tab1_id10), x, ACC_AIR);']}}
+  - {platform: homeassistant, id: st_Tab1_id11, entity_id: switch.air_purifier_power_switch, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id11), id(lbl_Tab1_id11), x, ACC_AIR);']}}
+  - {platform: homeassistant, id: st_Tab1_id17, entity_id: light.mexico, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id17), id(lbl_Tab1_id17), x, ACC_LIGHT, id(bar_Tab1_id17));']}}
+  - {platform: homeassistant, id: st_Tab1_id18, entity_id: light.luz_techo, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab1_id18), id(lbl_Tab1_id18), x, ACC_LIGHT, id(bar_Tab1_id18));']}}
+  # 3D Room
+  - {platform: homeassistant, id: st_Tab2_id0, entity_id: light.hexagon, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id0), id(lbl_Tab2_id0), x, ACC_LIGHT, id(bar_Tab2_id0));']}}
+  - {platform: homeassistant, id: st_Tab2_id1, entity_id: switch.mini_smart_plug_enchufe_1, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id1), id(lbl_Tab2_id1), x, ACC_WATER);']}}
+  - {platform: homeassistant, id: st_Tab2_id2, entity_id: switch.mini_smart_plug_2_enchufe_1, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id2), id(lbl_Tab2_id2), x, ACC_WATER);']}}
+  - {platform: homeassistant, id: st_Tab2_id3, entity_id: switch.aquila_enchufe, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id3), id(lbl_Tab2_id3), x, ACC_PRINTER);']}}
+  - {platform: homeassistant, id: st_Tab2_id4, entity_id: switch.cr10s_office_equipment_outlet, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id4), id(lbl_Tab2_id4), x, ACC_PRINTER);']}}
+  - {platform: homeassistant, id: st_Tab2_id5, entity_id: switch.resina_enchufe_1, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id5), id(lbl_Tab2_id5), x, ACC_PRINTER);']}}
+  - {platform: homeassistant, id: st_Tab2_id6, entity_id: light.gabinete, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id6), id(lbl_Tab2_id6), x, ACC_LIGHT, id(bar_Tab2_id6));']}}
+  - {platform: homeassistant, id: st_Tab2_id7, entity_id: switch.sunlus1_encendido_secador, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id7), id(lbl_Tab2_id7), x, ACC_AIR);']}}
+  - {platform: homeassistant, id: st_Tab2_id8, entity_id: switch.gaming_pixel_light_power_switch, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id8), id(lbl_Tab2_id8), x, ACC_LIGHT);']}}
+  - {platform: homeassistant, id: st_Tab2_id9, entity_id: light.server_monitor_brillo_pantalla, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id9), id(lbl_Tab2_id9), x, ACC_LIGHT, id(bar_Tab2_id9));']}}
+  - {platform: homeassistant, id: st_Tab2_id10, entity_id: switch.pcgaming_pc_gaming_outlet, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id10), id(lbl_Tab2_id10), x, ACC_MEDIA);']}}
+  - {platform: homeassistant, id: st_Tab2_id11, entity_id: switch.encender_pc, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id11), id(lbl_Tab2_id11), x, ACC_MEDIA);']}}
+  - {platform: homeassistant, id: st_Tab2_id12, entity_id: switch.pecera_enchufe_1, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id12), id(lbl_Tab2_id12), x, ACC_AIR);']}}
+  - {platform: homeassistant, id: st_Tab2_id13, entity_id: switch.air_conditioner, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id13), id(lbl_Tab2_id13), x, ACC_AC); lv_obj_set_style_opa(id(ac3d_bg), x == "on" ? LV_OPA_40 : 38, LV_PART_MAIN);']}}
+  - {platform: homeassistant, id: st_Tab2_id14, entity_id: light.ventilador_holografico, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id14), id(lbl_Tab2_id14), x, ACC_LIGHT, id(bar_Tab2_id14)); lv_obj_set_style_opa(id(holo_bg), x == "on" ? LV_OPA_50 : 38, LV_PART_MAIN); lv_obj_set_style_opa(id(holo_bg2), x == "on" ? LV_OPA_70 : 46, LV_PART_MAIN);']}}
+
+  # --- Brillo de las luces (atributo brightness 0-255 -> barra 0-100) ---
+  - {platform: homeassistant, id: bri_Tab1_id4, entity_id: light.awtrix_e159dc_matrix, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab1_id4), x);']}}
+  - {platform: homeassistant, id: bri_Tab1_id5, entity_id: light.rgbic_tv_backlight_2, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab1_id5), x);']}}
+  - {platform: homeassistant, id: bri_Tab1_id8, entity_id: light.wled, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab1_id8), x);']}}
+  - {platform: homeassistant, id: bri_Tab1_id17, entity_id: light.mexico, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab1_id17), x);']}}
+  - {platform: homeassistant, id: bri_Tab1_id18, entity_id: light.luz_techo, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab1_id18), x);']}}
+  - {platform: homeassistant, id: bri_Tab2_id0, entity_id: light.hexagon, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab2_id0), x);']}}
+  - {platform: homeassistant, id: bri_Tab2_id6, entity_id: light.gabinete, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab2_id6), x);']}}
+  - {platform: homeassistant, id: bri_Tab2_id9, entity_id: light.server_monitor_brillo_pantalla, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab2_id9), x);']}}
+  - {platform: homeassistant, id: bri_Tab2_id14, entity_id: light.ventilador_holografico, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab2_id14), x);']}}
+
 ################################################################################
 # Images
 ################################################################################
 image:
-  # Los iconos de 50x50 comparten resize/type/transparency via merge key (<<:)
-  # heredado de esta primera entrada, para no repetirlos ~28 veces.
+  # --- Fondos decorativos de las tarjetas grandes (mdi = Material Design Icons) ---
+  - {file: "mdi:snowflake", id: bg_snow, resize: 150x150, type: GRAYSCALE, transparency: alpha_channel}
+  - {file: "mdi:snowflake", id: bg_snow_small, resize: 56x56, type: GRAYSCALE, transparency: alpha_channel}
+  - {file: "mdi:fan", id: bg_fan, resize: 120x120, type: GRAYSCALE, transparency: alpha_channel}
+  - {file: "mdi:shimmer", id: bg_shimmer, resize: 40x40, type: GRAYSCALE, transparency: alpha_channel}
+  - {file: "mdi:speaker", id: bg_speaker, resize: 110x110, type: GRAYSCALE, transparency: alpha_channel}
+
+  # --- Iconos de estado de la barra superior (24x24) ---
+  # Comparten resize/type/transparency via anclas YAML (&...) definidas en la primera entrada.
   - file: "images/Icons/battery-charging.png"
     id: img_bat_charging
-    resize: &icon_defaults 50x50
+    resize: &status_size 24x24
     type: &icon_type RGB565
     transparency: &icon_transparency alpha_channel
 
-  - file: "images/Icons/battery-high.png"     # Consigue un icono de batería llena
+  - file: "images/Icons/battery-high.png"
     id: img_bat_100
-    resize: *icon_defaults
+    resize: *status_size
     type: *icon_type
     transparency: *icon_transparency
 
-  - file: "images/Icons/battery-medium.png"   # Icono batería media
+  - file: "images/Icons/battery-medium.png"
     id: img_bat_50
-    resize: *icon_defaults
+    resize: *status_size
     type: *icon_type
     transparency: *icon_transparency
 
-  - file: "images/Icons/battery-outline.png"  # Icono batería baja
+  - file: "images/Icons/battery-outline.png"
     id: img_bat_0
-    resize: *icon_defaults
-    type: *icon_type
-    transparency: *icon_transparency
-  - file: "images/Icons/clock.png" # Cambia la ruta si es necesario
-    id: clock_icon
-    resize: *icon_defaults
-    type: *icon_type
-    transparency: *icon_transparency
-# Icono HA Conectado (puedes usar el mismo para ambos y solo cambiar color)
-  - file: "images/Icons/ha.png" # Asegúrate de tener este archivo
-    id: img_ha_icon
-    resize: *icon_defaults
+    resize: *status_size
     type: *icon_type
     transparency: *icon_transparency
 
-  # Icono cuando hay internet (Wifi Custom)
+  - file: "images/Icons/ha.png"
+    id: img_ha_icon
+    resize: *status_size
+    type: *icon_type
+    transparency: *icon_transparency
+
   - file: "images/Icons/wifi-custom.png"
     id: img_wifi_on
-    resize: *icon_defaults
+    resize: *status_size
     type: *icon_type
     transparency: *icon_transparency
 
-  # Icono cuando NO hay internet (Wifi Cancel)
   - file: "images/Icons/wifi-cancel-custom.png"
     id: img_wifi_off
-    resize: *icon_defaults
+    resize: *status_size
     type: *icon_type
     transparency: *icon_transparency
 
-  - file: "images/Icons/air-conditioner-custom.png"
-    id: ac_icon
-    resize: *icon_defaults
-    type: *icon_type
-    transparency: *icon_transparency
-
+  # --- Iconos de las tarjetas (36x36) ---
   - file: "images/Icons/fish-custom.png"
     id: fish_icon
-    resize: *icon_defaults
+    resize: &icon_defaults 36x36
     type: *icon_type
     transparency: *icon_transparency
 
@@ -831,18 +946,6 @@ image:
     type: *icon_type
     transparency: *icon_transparency
 
-  - file: "images/Icons/water-percent-custom.png"
-    id: humedad_icon
-    resize: *icon_defaults
-    type: *icon_type
-    transparency: *icon_transparency
-
-  - file: "images/Icons/thermometer-custom.png"
-    id: temperatura_icon
-    resize: *icon_defaults
-    type: *icon_type
-    transparency: *icon_transparency
-
   - file: "images/Icons/pc.png"
     id: pc_icon
     resize: *icon_defaults
@@ -864,19 +967,6 @@ image:
   - file: "images/Icons/anycubic.png"
     id: anycubic_icon
     resize: *icon_defaults
-    type: *icon_type
-    transparency: *icon_transparency
-
-  # Estos dos son 24x24 (botones de volumen, más pequeños), por eso no heredan *icon_defaults
-  - file: "images/Icons/volumeDown.png"
-    id: imgVolDown
-    resize: 24x24
-    type: *icon_type
-    transparency: *icon_transparency
-
-  - file: "images/Icons/volumeUp.png"
-    id: imgVolUp
-    resize: 24x24
     type: *icon_type
     transparency: *icon_transparency
 
@@ -935,30 +1025,95 @@ color:
     blue: 20%
   - id: my_cyan
     hex: 4A90E2
+  # --- Paleta del rediseño (fondo oscuro + tarjetas) ---
+  - id: c_bg          # fondo general
+    hex: 0E1116
+  - id: c_card        # tarjeta apagada
+    hex: 1A1F27
+  - id: c_card_on     # tarjeta encendida
+    hex: 14304D
+  - id: c_btn         # botones redondos / tarjeta presionada
+    hex: 262D38
+  - id: c_na          # tarjeta no disponible
+    hex: 14181E
+  - id: c_na_border
+    hex: 3A424E
+  - id: c_text
+    hex: E8ECF1
+  - id: c_muted       # texto secundario
+    hex: 8B95A3
+  - id: c_bar_bg      # fondo de la barra de brillo
+    hex: 24384F
+  - id: c_on_icon     # icono / barra encendida
+    hex: 7FB8FF
+  - id: c_grad_ac     # degradado de las tarjetas A/C
+    hex: 163A5E
+  - id: c_grad_media  # degradado tarjetas volumen / holograma
+    hex: 2E2150
+  - id: c_accent      # acento general (fecha, pestaña activa)
+    hex: 4DA3FF
+  - id: c_alert       # alerta de persona
+    hex: E5484D
+  - id: c_holo        # holograma (cian)
+    hex: 3DD6F5
+  - id: c_eq_low      # ecualizador / bocina (morado)
+    hex: B48CFF
+  - id: c_eq_high     # punta del ecualizador (rosa)
+    hex: FF7AC6
 
 ################################################################################
 # Fonts
 ################################################################################
 
 font:
+  # GF_Latin_Core incluye acentos y ñ (Mié, Sáb, Cámaras...)
   # Tamaño pequeño/normal
   - file: "gfonts://Montserrat"
     id: ui_font_12
     size: 12
     bpp: 4
+    glyphsets: [GF_Latin_Core]
+
+  # Nombre de cada tarjeta (semibold)
+  - file: {type: gfonts, family: Montserrat, weight: 600}
+    id: ui_font_14b
+    size: 14
+    bpp: 4
+    glyphsets: [GF_Latin_Core]
 
   # Tamaño normal (para títulos o ajustes)
   - file: "gfonts://Montserrat"
     id: ui_font_16
     size: 16
     bpp: 4
-    
+    glyphsets: [GF_Latin_Core]
 
-  # Reloj Gigante (Números finos se ven mejor)
-  - file: "gfonts://Montserrat"
+  # Títulos de las tarjetas grandes (A/C)
+  - file: {type: gfonts, family: Montserrat, weight: 700}
+    id: font_title
+    size: 18
+    bpp: 4
+    glyphsets: [GF_Latin_Core]
+
+  # Temperatura grande de la tarjeta A/C
+  - file: {type: gfonts, family: Montserrat, weight: 700}
+    id: font_big
+    size: 34
+    glyphs: "0123456789.-°%"
+    bpp: 4
+
+  # Reloj en reposo (pantalla "apagada" con reloj)
+  - file: {type: gfonts, family: Montserrat, weight: 300}
+    id: font_idle
+    size: 110
+    glyphs: "0123456789:-"
+    bpp: 4
+
+  # Reloj de la barra superior
+  - file: {type: gfonts, family: Montserrat, weight: 700}
     id: font_clock
-    size: 48
-    glyphs: "0123456789:AMP"
+    size: 28
+    glyphs: "0123456789:-"
     bpp: 4
 
 
@@ -976,46 +1131,35 @@ lvgl:
   align: center
   id: screen
 
-
-
-
+  # Estilo base de todas las tarjetas (button). Los botones redondos y la barra
+  # de navegación sobreescriben lo que necesitan.
   theme:
     button:
-      # --- ESTADO APAGADO ---
+      # --- APAGADO ---
       radius: 16
-      # IMPORTANTE: Intenta que este color sea IGUAL al fondo de tus iconos
-      # Si tus iconos son gris oscuro, pon este bg_color igual.
-      bg_color: 0x2A2A2A     # Gris Oscuro
+      bg_color: c_card
       bg_opa: 100%
-
-      border_width: 0        # Sin borde apagado
-      shadow_width: 0        # Sin sombra apagado (se ve plano/limpio)
-      text_color: 0xEEEEEE   # Blanco hueso
-
-      # --- EFECTO AL PULSAR ---
+      border_width: 2
+      border_color: c_card
+      shadow_width: 0
+      pad_all: 10
+      text_color: c_text
+      # --- AL PULSAR ---
       pressed:
-        bg_color: 0x363636   # Un gris un pelín más claro al tocar
-        transform_height: -2 # Pequeño rebote
-
-      # --- ESTADO ENCENDIDO (AQUÍ ESTÁ EL TRUCO) ---
+        bg_color: c_btn
+      # --- ENCENDIDO ---
       checked:
-        # Mantenemos el fondo gris para que no choque con tu icono
-        bg_color: 0x2A2A2A
-        
-        # Agregamos borde y sombra Cyan para indicar "ON"
-        border_width: 2
+        bg_color: c_card_on
         border_color: my_cyan
-        
-        # Efecto de luz de neón
-        shadow_width: 20
-        shadow_color: my_cyan
-        shadow_opa: 60%      # Resplandor fuerte
-        
-        text_color: my_cyan  # El texto también se ilumina
+        text_color: my_white
+      # --- NO DISPONIBLE (entidad unavailable en HA) ---
+      disabled:
+        bg_color: c_na
+        border_color: c_na_border
+        text_color: c_muted
 
     label:
       text_font: ui_font_12
-
 
   widgets:
     - obj:
@@ -1023,299 +1167,721 @@ lvgl:
         width: 800
         align: center
         pad_all: 0
-        bg_opa: 0%
+        radius: 0
+        border_width: 0
+        bg_color: c_bg
+        bg_opa: 100%
+        scrollable: false
         widgets:
 
+        ########################################################################
+        # BARRA SUPERIOR: hora, fecha, clima, temperaturas, wifi, HA, batería
+        ########################################################################
+        - obj:
+            x: 0
+            y: 0
+            width: 800
+            height: 56
+            pad_all: 0
+            radius: 0
+            bg_color: c_bg
+            bg_opa: 100%
+            border_width: 1
+            border_side: BOTTOM
+            border_color: c_card
+            scrollable: false
+            widgets:
+              # Hora y fecha (las actualiza el script update_clock)
+              - label: {id: time_hour, text: "--:--", align: LEFT_MID, x: 16, text_font: font_clock, text_color: c_text}
+              - label: {id: date_label, text: "", align: LEFT_MID, x: 104, y: 3, text_color: c_accent}
+
+              # Clima exterior (weather.forecast_casa)
+              - label: {id: weather_temp_lbl, text: "--°", align: LEFT_MID, x: 200, y: -8, text_font: ui_font_16, text_color: c_text}
+              - label: {id: weather_hum_lbl, text: "--%", align: LEFT_MID, x: 254, y: -7, text_color: c_muted}
+              - label: {id: weather_cond_lbl, text: "Exterior", align: LEFT_MID, x: 200, y: 11, text_color: c_muted}
+
+              # Grupo derecho en fila (flex)
+              - obj:
+                  align: RIGHT_MID
+                  x: -12
+                  width: SIZE_CONTENT
+                  height: 40
+                  pad_all: 0
+                  bg_opa: 0%
+                  border_width: 0
+                  scrollable: false
+                  layout:
+                    pad_column: 6
+                    type: FLEX
+                    flex_flow: ROW
+                    flex_align_cross: CENTER
+                    flex_align_track: CENTER
+                  widgets:
+                    - label: {text: "Cuarto", text_color: c_muted}
+                    - label: {id: temp_val, text: "--°", text_font: ui_font_14b, text_color: c_text}
+                    - label: {id: hum_val, text: "--%", text_color: c_muted}
+                    - label: {text: "  3D", text_color: c_muted}
+                    - label: {id: temp_val_3d, text: "--°", text_font: ui_font_14b, text_color: c_text}
+                    - label: {id: hum_val_3d, text: "--%", text_color: c_muted}
+                    # wifi_widget / ha_status_widget / bat_* los recolorean wifi:, api: y bat_voltage
+                    - image: {id: wifi_widget, src: img_wifi_off, image_recolor: my_red, image_recolor_opa: 100%}
+                    - label: {id: wifi_pct_label, text: "0%", text_color: c_text}
+                    - image: {id: ha_status_widget, src: img_ha_icon, image_recolor: my_red, image_recolor_opa: 100%}
+                    - image: {id: bat_icon_widget, src: img_bat_50, image_recolor: my_white, image_recolor_opa: 100%}
+                    - label: {id: bat_label_widget, text: "--%", text_color: c_text}
+
+        ########################################################################
+        # PÁGINAS (tabview: se cambia deslizando o con la barra inferior)
+        ########################################################################
         - tabview:
-            bg_color: my_black
-            text_color: my_black
-            text_font: ui_font_16
             id: paginador
+            x: 0
+            y: 56
+            width: 800
+            height: 424
+            position: BOTTOM
+            size: 64
+            bg_color: c_bg
+            bg_opa: 100%
+            border_width: 0
+            radius: 0
+            pad_all: 0
+            content_style:
+              bg_opa: 0%
+              pad_all: 0
             tab_style:
-                bg_color: my_black
-                text_color: my_white
-                text_font: ui_font_16 # Usamos la fuente 16 para que se lea bien
-                pad_top: 10
-                pad_bottom: 5
-                
-                # CORRECCIÓN AQUÍ: Quitamos "state_"
-            checked:
-                text_color: my_cyan
-                bg_color: my_black
-                
-                # 1. Quitamos el borde que se encimaba
+              bg_color: c_bg
+              bg_opa: 100%
+              border_width: 1
+              border_side: TOP
+              border_color: c_card
+              pad_all: 8
+              items:
+                bg_opa: 0%
                 border_width: 0
-                
-                # 2. Creamos una "Sombra" que parece una línea
-                shadow_width: 0       # 0 = Sombra dura (sin borrosidad)
-                shadow_spread: 3      # Grosor de la línea (3px)
-                shadow_color: my_cyan # Color neón
-                shadow_opa: 100%      # Opacidad total
-                
-                # 3. La movemos hacia abajo (Eje Y) para alejarla del texto
-                shadow_ofs_y: 15      # <--- JUEGA CON ESTE VALOR
-                shadow_ofs_x: 0
+                radius: 14
+                pad_all: 0
+                text_font: ui_font_16   # acentos; los símbolos salen de montserrat_16 (fallback en on_boot)
+                text_color: c_muted
+                checked:
+                  bg_color: c_card_on
+                  bg_opa: 100%
+                  border_width: 2
+                  border_color: c_accent
+                  text_color: c_text
             tabs:
-              - name: "Eduardo Room"
+
+              ##################################################################
+              # EDUARDO ROOM
+              ##################################################################
+              - name: "  Eduardo Room"
+                id: tab_eduardo
+                pad_all: 0
+                scrollable: false
                 widgets:
-                # --- FILA 1 (y: 20) ---
-                  - { button: { x: 60, y: 20, width: 90, height: 90, id: btn_Tab1_id0, widgets: [ {image: {src: ac_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "A/C", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: mabe_fan] } } }
-                  - { button: { x: 200, y: 20, width: 90, height: 90, id: btn_Tab1_id1, checkable: true, widgets: [ {image: {src: fish_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Aquarium", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: pecera_enchufe] } } }
-                  - { button: { x: 340, y: 20, width: 90, height: 90, id: btn_Tab1_id2, widgets: [ {image: {src: lightbulb_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Luz Cuarto", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: luz_cuarto] } } }
-                  - { button: { x: 480, y: 20, width: 90, height: 90, id: btn_Tab1_id3, widgets: [ {image: {src: tv_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Xiaomi TV", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: tv_xiaomi] } } }
-                  - { button: { x: 620, y: 20, width: 90, height: 90, id: btn_Tab1_id4, widgets: [ {image: {src: clock_icon_digital, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Clock", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: clock_led] } } }
-
-                # --- FILA 2 (y: 130) ---
-                  - { button: { x: 60, y: 130, width: 90, height: 90, id: btn_Tab1_id5, widgets: [ {image: {src: lr_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "AmbiLight", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: tv_ambilight] } } }
-                  - { button: { x: 200, y: 130, width: 90, height: 90, id: btn_Tab1_id6, widgets: [ {image: {src: theater_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Theater", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: home_theather] } } }
-                  - { button: { x: 340, y: 130, width: 90, height: 90, id: btn_Tab1_id7, widgets: [ {image: {src: pump_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Aqua Pump", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: aquarium_pump] } } }
-                  - { button: { x: 480, y: 130, width: 90, height: 90, id: btn_Tab1_id8, widgets: [ {image: {src: led_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Led Bar", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: led_barras] } } }
-                  - { button: { x: 620, y: 130, width: 90, height: 90, id: btn_Tab1_id9, widgets: [ {image: {src: hvac_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Ducto", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: ducto] } } }
-
-                # --- FILA 3 (y: 240) ---
-                  - { button: { x: 130, y: 240, width: 90, height: 90, id: btn_Tab1_id10, widgets: [ {image: {src: humidifier_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Humidifier", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: smart_humidifier] } } }
-                  - { button: { x: 270, y: 240, width: 90, height: 90, id: btn_Tab1_id11, widgets: [ {image: {src: purifier_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Purifier", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: air_purifier] } } }
-                  - { button: { x: 410, y: 240, width: 90, height: 90, id: btn_Tab1_id17, widgets: [ {image: {src: fish_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "BettaLight", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: betta2_enchufe] } } }
-                  - { button: { x: 550, y: 240, width: 90, height: 90, id: btn_Tab1_id18, widgets: [ {image: {src: lightbulb_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "LuzTecho", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: techo_enchufe] } } }
-                                                   
-                # --- Volume ---
-                  - { button: { x: 10, y: 240, width: 55, height: 55, id: btn_Tab1_id14, widgets: [ {image: {src: imgVolUp, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Up", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: homeUp] } } }
-                  - { button: { x: 700, y: 240, width: 55, height: 55, id: btn_Tab1_id15, widgets: [ {image: {src: imgVolDown, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Down", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: homeDown] } } }
-
-                                                
-
-              - name: "3D Room"
-                widgets:
-                # --- FILA 1 (y: 20) ---
-                  - { button: { x: 60, y: 20, width: 90, height: 90, id: btn_Tab2_id0, widgets: [{image: {src: hexagon_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Hexagons", align: BOTTOM_MID}}], on_click: {then: [switch.toggle: hex_led]} } }
-                  - { button: { x: 200, y: 20, width: 90, height: 90, id: btn_Tab2_id1, widgets: [{image: {src: pump_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "BettaPump", align: BOTTOM_MID}}], on_click: {then: [switch.toggle: bettapump_enchufe]} } }
-                  - { button: { x: 340, y: 20, width: 90, height: 90, id: btn_Tab2_id2, widgets: [{image: {src: fish_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "BettaLight", align: BOTTOM_MID}}], on_click: {then: [switch.toggle: BettaLight_enchufe]} } }
-                  - { button: { x: 480, y: 20, width: 90, height: 90, id: btn_Tab2_id3, widgets: [{image: {src: i3d_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Aquila", align: BOTTOM_MID}}], on_click: {then: [switch.toggle: aquila_enchufe]} } }
-                  - { button: { x: 620, y: 20, width: 90, height: 90, id: btn_Tab2_id4, widgets: [{image: {src: i3d_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Cr10S", align: BOTTOM_MID}}], on_click: {then: [switch.toggle: cr10s_enchufe]} } }
-                # --- FILA 2 (y: 130) ---  
-                  - { button: { x: 60, y: 130, width: 90, height: 90, id: btn_Tab2_id5, widgets: [{image: {src: anycubic_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Anycubic", align: BOTTOM_MID}}], on_click: {then: [switch.toggle: anycubic_enchufe]} } }
-                  - { button: { x: 200, y: 130, width: 90, height: 90, id: btn_Tab2_id6, widgets: [{image: {src: led_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Gabinete", align: BOTTOM_MID}}], on_click: {then: [switch.toggle: gabinete_enchufe]} } }
-                  - { button: { x: 340, y: 130, width: 90, height: 90, id: btn_Tab2_id10, widgets: [ {image: {src: pc_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "PC", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: pc_switch] } } }
-                  - { button: { x: 480, y: 130, width: 90, height: 90, id: btn_Tab2_id11, widgets: [ {image: {src: lan_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "PC LAN", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: pc_lan_switch] } } }
-                  - { button: { x: 620, y: 130, width: 90, height: 90, id: btn_Tab2_id7, widgets: [ {image: {src: humidifier_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Sunlu", align: BOTTOM_MID}} ], on_click: { then: [switch.toggle: sunlu_enchufe] } } }
-                # --- FILA 3 (y: 240) ---  
-                  - { button: { x: 270, y: 240, width: 90, height: 90, id: btn_Tab2_id8, widgets: [{image: {src: pixel_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Pixel", align: BOTTOM_MID}}], on_click: {then: [switch.toggle: pixel_enchufe]} } }
-                  - { button: { x: 410, y: 240, width: 90, height: 90, id: btn_Tab2_id9, widgets: [{image: {src: monitor_icon, align: TOP_MID, y: 5, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Monitor", align: BOTTOM_MID}}], on_click: {then: [switch.toggle: monitor_enchufe]} } }
-                                                               
-              - name: "Ajustes"
-                widgets:
-                  - label:
-                      text: "Tiempo Pantalla:"
-                      x: 20
-                      y: 20
-                      text_font: ui_font_16
-
-                  - slider:
-                      id: timeout_slider
-                      x: 20
-                      y: 60
-                      width: 600
-                      height: 20
-                      min_value: 5     # Empezamos en 5 segundos
-                      max_value: 300   # Hasta 2 minutos (puedes subirlo a 300 si quieres)
-                      value: 20        # Valor inicial
-                      on_value:
-                        then:
-                          # Cuando mueves el slider, actualizas el 'number' 
-                          # y este a su vez ejecuta el lambda de arriba
-                          - number.set:
-                              id: screen_timeout_number
-                              value: !lambda return x;
-
-                  - label:
-                      id: timeout_display
-                      x: 650          # Justo a la par del slider
-                      y: 62            # Ajustado para centrar con el slider
-                      text: "20 seg"   # Texto inicial
-                      text_font: ui_font_16
-                      text_color: my_white
-                  - button:
-                      x: 20
-                      y: 200
-                      width: 150
-                      height: 40
+                  # --- Tarjeta A/C (fan.mabe) + temperatura del cuarto ---
+                  - obj:
+                      x: 16
+                      y: 12
+                      width: 200
+                      height: 200
+                      radius: 20
+                      bg_color: c_card
+                      bg_grad_color: c_grad_ac
+                      bg_grad_dir: VER
+                      border_width: 0
+                      pad_all: 16
+                      scrollable: false
+                      clip_corner: true
                       widgets:
-                        - label: {text: "REINICIAR ESP", align: center}
+                        # Fondo: copos tenues (más brillantes con el A/C encendido, ver st_*)
+                        - image: {id: ac1_bg, src: bg_snow, align: TOP_RIGHT, x: 52, y: -44, image_recolor: c_accent, image_recolor_opa: 100%, opa: 15%}
+                        - image: {id: ac1_bg2, src: bg_snow_small, align: BOTTOM_RIGHT, x: -58, y: -40, image_recolor: c_accent, image_recolor_opa: 100%, opa: 10%}
+                        - label: {text: "A/C", align: TOP_LEFT, text_font: font_title, text_color: c_text}
+                        - label: {id: lbl_Tab1_id0, text: "...", align: TOP_LEFT, y: 24, text_color: c_muted}
+                        - label: {id: ac1_temp, text: "--°", align: BOTTOM_LEFT, y: -18, text_font: font_big, text_color: c_text}
+                        - label: {id: ac1_hum, text: "Humedad --%", align: BOTTOM_LEFT, text_color: c_muted}
+                        - button:
+                            id: btn_Tab1_id0
+                            align: BOTTOM_RIGHT
+                            width: 48
+                            height: 48
+                            radius: 24
+                            pad_all: 0
+                            bg_color: c_btn
+                            border_width: 0
+                            checked:
+                              bg_color: my_cyan
+                            widgets:
+                              - label: {text: "", align: CENTER, text_font: montserrat_20}
+                            on_click:
+                              then:
+                                - switch.toggle: mabe_fan
+
+                  # --- Tarjeta volumen Home Theater ---
+                  - obj:
+                      x: 16
+                      y: 224
+                      width: 200
+                      height: 124
+                      radius: 20
+                      bg_color: c_card
+                      bg_grad_color: c_grad_media
+                      bg_grad_dir: VER
+                      border_width: 0
+                      pad_all: 14
+                      scrollable: false
+                      clip_corner: true
+                      widgets:
+                        # Fondo: bocina tenue
+                        - image: {src: bg_speaker, align: TOP_RIGHT, x: 34, y: -30, image_recolor: c_eq_low, image_recolor_opa: 100%, opa: 14%}
+                        - label: {text: "Home Theater", align: TOP_LEFT, text_font: ui_font_14b, text_color: c_text}
+                        - label: {text: "Volumen", align: TOP_LEFT, y: 18, text_color: c_muted}
+                        # Ecualizador decorativo (se ilumina con el Theater encendido, ver st_Tab1_id6)
+                        - obj:
+                            id: eq_bars
+                            align: BOTTOM_MID
+                            y: -6
+                            width: 70
+                            height: 34
+                            pad_all: 0
+                            bg_opa: 0%
+                            border_width: 0
+                            opa: 35%
+                            clickable: false
+                            scrollable: false
+                            layout:
+                              pad_column: 4
+                              type: FLEX
+                              flex_flow: ROW
+                              flex_align_main: CENTER
+                              flex_align_cross: END
+                              flex_align_track: END
+                            widgets: [{obj: {width: 6, height: 10, radius: 3, pad_all: 0, border_width: 0, bg_color: c_eq_low, bg_grad_color: c_eq_high, bg_grad_dir: VER, clickable: false, scrollable: false}}, {obj: {width: 6, height: 20, radius: 3, pad_all: 0, border_width: 0, bg_color: c_eq_low, bg_grad_color: c_eq_high, bg_grad_dir: VER, clickable: false, scrollable: false}}, {obj: {width: 6, height: 28, radius: 3, pad_all: 0, border_width: 0, bg_color: c_eq_low, bg_grad_color: c_eq_high, bg_grad_dir: VER, clickable: false, scrollable: false}}, {obj: {width: 6, height: 16, radius: 3, pad_all: 0, border_width: 0, bg_color: c_eq_low, bg_grad_color: c_eq_high, bg_grad_dir: VER, clickable: false, scrollable: false}}, {obj: {width: 6, height: 24, radius: 3, pad_all: 0, border_width: 0, bg_color: c_eq_low, bg_grad_color: c_eq_high, bg_grad_dir: VER, clickable: false, scrollable: false}}, {obj: {width: 6, height: 32, radius: 3, pad_all: 0, border_width: 0, bg_color: c_eq_low, bg_grad_color: c_eq_high, bg_grad_dir: VER, clickable: false, scrollable: false}}, {obj: {width: 6, height: 14, radius: 3, pad_all: 0, border_width: 0, bg_color: c_eq_low, bg_grad_color: c_eq_high, bg_grad_dir: VER, clickable: false, scrollable: false}}]
+                        - button:
+                            id: btn_Tab1_id15
+                            align: BOTTOM_LEFT
+                            width: 48
+                            height: 48
+                            radius: 24
+                            pad_all: 0
+                            bg_color: c_btn
+                            border_width: 0
+                            widgets:
+                              - label: {text: "", align: CENTER, text_font: montserrat_20}
+                            on_click:
+                              then:
+                                - switch.toggle: homeDown
+                        - button:
+                            id: btn_Tab1_id14
+                            align: BOTTOM_RIGHT
+                            width: 48
+                            height: 48
+                            radius: 24
+                            pad_all: 0
+                            bg_color: c_btn
+                            border_width: 0
+                            widgets:
+                              - label: {text: "", align: CENTER, text_font: montserrat_20}
+                            on_click:
+                              then:
+                                - switch.toggle: homeUp
+
+                  # --- Grid de tarjetas (5 x 3) ---
+                  # Cada tarjeta: icono (hijo 0) + nombre + estado (lbl_*) [+ barra de brillo bar_* en luces]
+                  - obj:
+                      x: 228
+                      y: 12
+                      width: 556
+                      height: 336
+                      pad_all: 0
+                      bg_opa: 0%
+                      border_width: 0
+                      scrollable: false
+                      layout:
+                        pad_row: 10
+                        pad_column: 10
+                        type: FLEX
+                        flex_flow: ROW_WRAP
+                      widgets:
+                        - {button: {id: btn_Tab1_id1, width: 103, height: 105, on_click: {then: [switch.toggle: pecera_enchufe]}, widgets: [{image: {src: fish_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Aquarium", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab1_id1, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab1_id2, width: 103, height: 105, on_click: {then: [switch.toggle: luz_cuarto]}, widgets: [{image: {src: lightbulb_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Luz Cuarto", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab1_id2, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab1_id3, width: 103, height: 105, on_click: {then: [switch.toggle: tv_xiaomi]}, widgets: [{image: {src: tv_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Xiaomi TV", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab1_id3, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab1_id4, width: 103, height: 105, on_click: {then: [switch.toggle: clock_led]}, widgets: [{image: {src: clock_icon_digital, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Clock", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab1_id4, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}, {bar: {id: bar_Tab1_id4, align: BOTTOM_LEFT, y: 7, width: 83, height: 4, min_value: 0, max_value: 100, value: 0, bg_color: c_bar_bg, indicator: {bg_color: c_on_icon}}}]}}
+                        - {button: {id: btn_Tab1_id5, width: 103, height: 105, on_click: {then: [switch.toggle: tv_ambilight]}, widgets: [{image: {src: lr_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "AmbiLight", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab1_id5, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}, {bar: {id: bar_Tab1_id5, align: BOTTOM_LEFT, y: 7, width: 83, height: 4, min_value: 0, max_value: 100, value: 0, bg_color: c_bar_bg, indicator: {bg_color: c_on_icon}}}]}}
+
+                        - {button: {id: btn_Tab1_id6, width: 103, height: 105, on_click: {then: [switch.toggle: home_theather]}, widgets: [{image: {src: theater_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Theater", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab1_id6, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab1_id7, width: 103, height: 105, on_click: {then: [switch.toggle: aquarium_pump]}, widgets: [{image: {src: pump_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Aqua Pump", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab1_id7, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab1_id8, width: 103, height: 105, on_click: {then: [switch.toggle: led_barras]}, widgets: [{image: {src: led_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Led Bar", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab1_id8, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}, {bar: {id: bar_Tab1_id8, align: BOTTOM_LEFT, y: 7, width: 83, height: 4, min_value: 0, max_value: 100, value: 0, bg_color: c_bar_bg, indicator: {bg_color: c_on_icon}}}]}}
+                        - {button: {id: btn_Tab1_id9, width: 103, height: 105, on_click: {then: [switch.toggle: ducto]}, widgets: [{image: {src: hvac_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Ducto", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab1_id9, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab1_id10, width: 103, height: 105, on_click: {then: [switch.toggle: smart_humidifier]}, widgets: [{image: {src: humidifier_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Humidifier", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab1_id10, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+
+                        - {button: {id: btn_Tab1_id11, width: 103, height: 105, on_click: {then: [switch.toggle: air_purifier]}, widgets: [{image: {src: purifier_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Purifier", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab1_id11, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab1_id17, width: 103, height: 105, on_click: {then: [switch.toggle: mexico_luz]}, widgets: [{image: {src: lightbulb_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Mexico", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab1_id17, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}, {bar: {id: bar_Tab1_id17, align: BOTTOM_LEFT, y: 7, width: 83, height: 4, min_value: 0, max_value: 100, value: 0, bg_color: c_bar_bg, indicator: {bg_color: c_on_icon}}}]}}
+                        - {button: {id: btn_Tab1_id18, width: 103, height: 105, on_click: {then: [switch.toggle: techo_enchufe]}, widgets: [{image: {src: lightbulb_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Luz Techo", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab1_id18, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}, {bar: {id: bar_Tab1_id18, align: BOTTOM_LEFT, y: 7, width: 83, height: 4, min_value: 0, max_value: 100, value: 0, bg_color: c_bar_bg, indicator: {bg_color: c_on_icon}}}]}}
+
+              ##################################################################
+              # 3D ROOM
+              ##################################################################
+              - name: "  3D Room"
+                id: tab_3d
+                pad_all: 0
+                scrollable: false
+                widgets:
+                  # --- Tarjeta A/C 3D Room (switch.air_conditioner) ---
+                  - obj:
+                      x: 16
+                      y: 12
+                      width: 200
+                      height: 200
+                      radius: 20
+                      bg_color: c_card
+                      bg_grad_color: c_grad_ac
+                      bg_grad_dir: VER
+                      border_width: 0
+                      pad_all: 16
+                      scrollable: false
+                      clip_corner: true
+                      widgets:
+                        # Fondo: copos tenues (más brillantes con el A/C encendido, ver st_*)
+                        - image: {id: ac3d_bg, src: bg_snow, align: TOP_RIGHT, x: 52, y: -44, image_recolor: c_accent, image_recolor_opa: 100%, opa: 15%}
+                        - image: {id: ac3d_bg2, src: bg_snow_small, align: BOTTOM_RIGHT, x: -58, y: -40, image_recolor: c_accent, image_recolor_opa: 100%, opa: 10%}
+                        - label: {text: "A/C 3D Room", align: TOP_LEFT, text_font: font_title, text_color: c_text}
+                        - label: {id: lbl_Tab2_id13, text: "...", align: TOP_LEFT, y: 24, text_color: c_muted}
+                        - label: {id: ac3d_temp, text: "--°", align: BOTTOM_LEFT, y: -18, text_font: font_big, text_color: c_text}
+                        - label: {id: ac3d_hum, text: "Humedad --%", align: BOTTOM_LEFT, text_color: c_muted}
+                        - button:
+                            id: btn_Tab2_id13
+                            align: BOTTOM_RIGHT
+                            width: 48
+                            height: 48
+                            radius: 24
+                            pad_all: 0
+                            bg_color: c_btn
+                            border_width: 0
+                            checked:
+                              bg_color: my_cyan
+                            widgets:
+                              - label: {text: "", align: CENTER, text_font: montserrat_20}
+                            on_click:
+                              then:
+                                - switch.toggle: ac_3d
+
+                  # --- Tarjeta Holograma (light.ventilador_holografico) ---
+                  - obj:
+                      x: 16
+                      y: 224
+                      width: 200
+                      height: 124
+                      radius: 20
+                      bg_color: c_card
+                      bg_grad_color: c_grad_media
+                      bg_grad_dir: VER
+                      border_width: 0
+                      pad_all: 14
+                      scrollable: false
+                      clip_corner: true
+                      widgets:
+                        # Fondo: ventilador holográfico + destellos (más brillantes encendido, ver st_Tab2_id14)
+                        - image: {id: holo_bg, src: bg_fan, align: TOP_RIGHT, x: 38, y: -34, image_recolor: c_holo, image_recolor_opa: 100%, opa: 15%}
+                        - image: {id: holo_bg2, src: bg_shimmer, align: TOP_RIGHT, x: -64, y: -2, image_recolor: c_eq_high, image_recolor_opa: 100%, opa: 18%}
+                        - label: {text: "Holograma", align: TOP_LEFT, text_font: ui_font_14b, text_color: c_text}
+                        - label: {id: lbl_Tab2_id14, text: "...", align: TOP_LEFT, y: 18, text_color: c_muted}
+                        - bar: {id: bar_Tab2_id14, align: BOTTOM_LEFT, y: -20, width: 110, height: 8, min_value: 0, max_value: 100, value: 0, bg_color: c_btn, indicator: {bg_color: c_on_icon}}
+                        - button:
+                            id: btn_Tab2_id14
+                            align: BOTTOM_RIGHT
+                            width: 44
+                            height: 44
+                            radius: 22
+                            pad_all: 0
+                            bg_color: c_btn
+                            border_width: 0
+                            checked:
+                              bg_color: my_cyan
+                            widgets:
+                              - label: {text: "", align: CENTER, text_font: montserrat_20}
+                            on_click:
+                              then:
+                                - switch.toggle: holo_luz
+
+                  # --- Grid de tarjetas (5 x 3) ---
+                  - obj:
+                      x: 228
+                      y: 12
+                      width: 556
+                      height: 336
+                      pad_all: 0
+                      bg_opa: 0%
+                      border_width: 0
+                      scrollable: false
+                      layout:
+                        pad_row: 10
+                        pad_column: 10
+                        type: FLEX
+                        flex_flow: ROW_WRAP
+                      widgets:
+                        - {button: {id: btn_Tab2_id0, width: 103, height: 105, on_click: {then: [switch.toggle: hex_led]}, widgets: [{image: {src: hexagon_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Hexagons", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id0, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}, {bar: {id: bar_Tab2_id0, align: BOTTOM_LEFT, y: 7, width: 83, height: 4, min_value: 0, max_value: 100, value: 0, bg_color: c_bar_bg, indicator: {bg_color: c_on_icon}}}]}}
+                        - {button: {id: btn_Tab2_id1, width: 103, height: 105, on_click: {then: [switch.toggle: bettapump_enchufe]}, widgets: [{image: {src: pump_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "BettaPump", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id1, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab2_id2, width: 103, height: 105, on_click: {then: [switch.toggle: BettaLight_enchufe]}, widgets: [{image: {src: fish_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "BettaLight", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id2, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab2_id3, width: 103, height: 105, on_click: {then: [switch.toggle: aquila_enchufe]}, widgets: [{image: {src: i3d_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Aquila", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id3, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab2_id4, width: 103, height: 105, on_click: {then: [switch.toggle: cr10s_enchufe]}, widgets: [{image: {src: i3d_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "CR10S", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id4, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+
+                        - {button: {id: btn_Tab2_id5, width: 103, height: 105, on_click: {then: [switch.toggle: anycubic_enchufe]}, widgets: [{image: {src: anycubic_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Anycubic", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id5, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab2_id6, width: 103, height: 105, on_click: {then: [switch.toggle: gabinete_enchufe]}, widgets: [{image: {src: led_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Gabinete", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id6, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}, {bar: {id: bar_Tab2_id6, align: BOTTOM_LEFT, y: 7, width: 83, height: 4, min_value: 0, max_value: 100, value: 0, bg_color: c_bar_bg, indicator: {bg_color: c_on_icon}}}]}}
+                        - {button: {id: btn_Tab2_id10, width: 103, height: 105, on_click: {then: [switch.toggle: pc_switch]}, widgets: [{image: {src: pc_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "PC", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id10, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab2_id11, width: 103, height: 105, on_click: {then: [switch.toggle: pc_lan_switch]}, widgets: [{image: {src: lan_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "PC LAN", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id11, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab2_id7, width: 103, height: 105, on_click: {then: [switch.toggle: sunlu_enchufe]}, widgets: [{image: {src: humidifier_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Sunlu", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id7, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+
+                        - {button: {id: btn_Tab2_id8, width: 103, height: 105, on_click: {then: [switch.toggle: pixel_enchufe]}, widgets: [{image: {src: pixel_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Pixel", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id8, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab2_id9, width: 103, height: 105, on_click: {then: [switch.toggle: monitor_enchufe]}, widgets: [{image: {src: monitor_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Monitor", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id9, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}, {bar: {id: bar_Tab2_id9, align: BOTTOM_LEFT, y: 7, width: 83, height: 4, min_value: 0, max_value: 100, value: 0, bg_color: c_bar_bg, indicator: {bg_color: c_on_icon}}}]}}
+                        - {button: {id: btn_Tab2_id12, width: 103, height: 105, on_click: {then: [switch.toggle: airwick_enchufe]}, widgets: [{image: {src: purifier_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Airwick", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id12, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+
+              ##################################################################
+              # CÁMARAS (Frigate)
+              ##################################################################
+              - name: "  Cámaras"
+                id: tab_camaras
+                pad_all: 0
+                scrollable: false
+                widgets:
+                  - obj:
+                      x: 16
+                      y: 14
+                      width: 248
+                      height: 140
+                      pad_all: 0
+                      radius: 12
+                      clip_corner: true
+                      border_width: 0
+                      bg_color: c_card
+                      scrollable: false
                       on_click:
                         then:
-                          - switch.turn_on: device_restart
+                          - script.execute: {id: show_cam, cam: dashcam, title: "Cam4K", alert: false}
+                      widgets:
+                        - image: {id: cam_w1, src: cam_img_1, align: CENTER}
+                        - obj: {align: BOTTOM_MID, width: 248, height: 26, radius: 0, pad_all: 0, border_width: 0, bg_color: my_black, bg_opa: 55%, clickable: false, scrollable: false, widgets: [{label: {text: "Cam4K", align: LEFT_MID, x: 10, text_font: ui_font_14b, text_color: c_text}}]}
+                  - obj:
+                      x: 276
+                      y: 14
+                      width: 248
+                      height: 140
+                      pad_all: 0
+                      radius: 12
+                      clip_corner: true
+                      border_width: 0
+                      bg_color: c_card
+                      scrollable: false
+                      on_click:
+                        then:
+                          - script.execute: {id: show_cam, cam: wyze_16, title: "3D Cam", alert: false}
+                      widgets:
+                        - image: {id: cam_w2, src: cam_img_2, align: CENTER}
+                        - obj: {align: BOTTOM_MID, width: 248, height: 26, radius: 0, pad_all: 0, border_width: 0, bg_color: my_black, bg_opa: 55%, clickable: false, scrollable: false, widgets: [{label: {text: "3D Cam", align: LEFT_MID, x: 10, text_font: ui_font_14b, text_color: c_text}}]}
+                  - obj:
+                      x: 536
+                      y: 14
+                      width: 248
+                      height: 140
+                      pad_all: 0
+                      radius: 12
+                      clip_corner: true
+                      border_width: 0
+                      bg_color: c_card
+                      scrollable: false
+                      on_click:
+                        then:
+                          - script.execute: {id: show_cam, cam: wyze_150, title: "Garage", alert: false}
+                      widgets:
+                        - image: {id: cam_w3, src: cam_img_3, align: CENTER}
+                        - obj: {align: BOTTOM_MID, width: 248, height: 26, radius: 0, pad_all: 0, border_width: 0, bg_color: my_black, bg_opa: 55%, clickable: false, scrollable: false, widgets: [{label: {text: "Garage", align: LEFT_MID, x: 10, text_font: ui_font_14b, text_color: c_text}}]}
+                  - obj:
+                      x: 146
+                      y: 168
+                      width: 248
+                      height: 140
+                      pad_all: 0
+                      radius: 12
+                      clip_corner: true
+                      border_width: 0
+                      bg_color: c_card
+                      scrollable: false
+                      on_click:
+                        then:
+                          - script.execute: {id: show_cam, cam: wyze_pan, title: "Wyze Pan", alert: false}
+                      widgets:
+                        - image: {id: cam_w4, src: cam_img_4, align: CENTER}
+                        - obj: {align: BOTTOM_MID, width: 248, height: 26, radius: 0, pad_all: 0, border_width: 0, bg_color: my_black, bg_opa: 55%, clickable: false, scrollable: false, widgets: [{label: {text: "Wyze Pan", align: LEFT_MID, x: 10, text_font: ui_font_14b, text_color: c_text}}]}
+                  - obj:
+                      x: 406
+                      y: 168
+                      width: 248
+                      height: 140
+                      pad_all: 0
+                      radius: 12
+                      clip_corner: true
+                      border_width: 0
+                      bg_color: c_card
+                      scrollable: false
+                      on_click:
+                        then:
+                          - script.execute: {id: show_cam, cam: dvr1, title: "DVR1", alert: false}
+                      widgets:
+                        - image: {id: cam_w5, src: cam_img_5, align: CENTER}
+                        - obj: {align: BOTTOM_MID, width: 248, height: 26, radius: 0, pad_all: 0, border_width: 0, bg_color: my_black, bg_opa: 55%, clickable: false, scrollable: false, widgets: [{label: {text: "DVR1", align: LEFT_MID, x: 10, text_font: ui_font_14b, text_color: c_text}}]}
+                  - obj: {id: cam_dot_1, hidden: true, x: 240, y: 24, width: 14, height: 14, radius: 7, bg_color: c_alert, border_width: 2, border_color: my_white, clickable: false, scrollable: false}
+                  - obj: {id: cam_dot_2, hidden: true, x: 500, y: 24, width: 14, height: 14, radius: 7, bg_color: c_alert, border_width: 2, border_color: my_white, clickable: false, scrollable: false}
+                  - obj: {id: cam_dot_3, hidden: true, x: 760, y: 24, width: 14, height: 14, radius: 7, bg_color: c_alert, border_width: 2, border_color: my_white, clickable: false, scrollable: false}
+                  - label: {text: "Toca una cámara para verla en grande", align: BOTTOM_MID, y: -18, text_color: c_muted}
 
+              ##################################################################
+              # AJUSTES
+              ##################################################################
+              - name: "  Ajustes"
+                id: tab_ajustes
+                pad_all: 0
+                scrollable: false
+                widgets:
+                  - obj:
+                      x: 16
+                      y: 12
+                      width: 376
+                      height: 336
+                      radius: 20
+                      bg_color: c_card
+                      border_width: 0
+                      pad_all: 16
+                      scrollable: false
+                      widgets:
+                        - label: {text: "Pantalla", align: TOP_LEFT, text_font: font_title, text_color: c_text}
+                        - label: {text: "Tiempo de pantalla", align: TOP_LEFT, y: 40, text_font: ui_font_14b, text_color: c_text}
+                        - label: {id: timeout_display, text: "20 seg", align: TOP_RIGHT, y: 40, text_font: ui_font_14b, text_color: c_accent}
+                        - slider:
+                            id: timeout_slider
+                            align: TOP_LEFT
+                            x: 8
+                            y: 72
+                            width: 328
+                            height: 12
+                            min_value: 5     # 5 segundos
+                            max_value: 300   # 5 minutos
+                            value: 20
+                            bg_color: c_btn
+                            indicator:
+                              bg_color: c_accent
+                            knob:
+                              bg_color: c_text
+                            on_value:
+                              then:
+                                # El number guarda el valor y actualiza el texto
+                                - number.set:
+                                    id: screen_timeout_number
+                                    value: !lambda return x;
+                        - label: {text: "Siempre encendida", align: TOP_LEFT, y: 112, text_font: ui_font_14b, text_color: c_text}
+                        - label: {text: "No se apaga sola", align: TOP_LEFT, y: 132, text_color: c_muted}
+                        - switch:
+                            id: sw_always_on
+                            align: TOP_RIGHT
+                            y: 106
+                            width: 56
+                            height: 30
+                            bg_color: c_btn
+                            indicator:
+                              checked:
+                                bg_color: c_accent
+                            knob:
+                              bg_color: c_text
+                            on_change:
+                              then:
+                                - lambda: 'id(opt_always_on) = x;'
+                                - script.execute: screen_timer
+                        - label: {text: "Volver al inicio", align: TOP_LEFT, y: 172, text_font: ui_font_14b, text_color: c_text}
+                        - label: {text: "Eduardo Room al apagarse", align: TOP_LEFT, y: 192, text_color: c_muted}
+                        - switch:
+                            id: sw_auto_home
+                            align: TOP_RIGHT
+                            y: 166
+                            width: 56
+                            height: 30
+                            bg_color: c_btn
+                            indicator:
+                              checked:
+                                bg_color: c_accent
+                            knob:
+                              bg_color: c_text
+                            on_change:
+                              then:
+                                - lambda: 'id(opt_auto_home) = x;'
+                        - label: {text: "Reloj en reposo", align: TOP_LEFT, y: 232, text_font: ui_font_14b, text_color: c_text}
+                        - label: {text: "Muestra la hora en vez de negro", align: TOP_LEFT, y: 252, text_color: c_muted}
+                        - switch:
+                            id: sw_clock_idle
+                            align: TOP_RIGHT
+                            y: 226
+                            width: 56
+                            height: 30
+                            bg_color: c_btn
+                            indicator:
+                              checked:
+                                bg_color: c_accent
+                            knob:
+                              bg_color: c_text
+                            on_change:
+                              then:
+                                - lambda: 'id(opt_clock_idle) = x;'
+                  - obj:
+                      x: 408
+                      y: 12
+                      width: 376
+                      height: 186
+                      radius: 20
+                      bg_color: c_card
+                      border_width: 0
+                      pad_all: 16
+                      scrollable: false
+                      widgets:
+                        - label: {text: "Alertas", align: TOP_LEFT, text_font: font_title, text_color: c_text}
+                        - label: {text: "Alertas de persona", align: TOP_LEFT, y: 40, text_font: ui_font_14b, text_color: c_text}
+                        - switch:
+                            id: sw_alerts
+                            align: TOP_RIGHT
+                            y: 34
+                            width: 56
+                            height: 30
+                            bg_color: c_btn
+                            indicator:
+                              checked:
+                                bg_color: c_accent
+                            knob:
+                              bg_color: c_text
+                            on_change:
+                              then:
+                                - lambda: 'id(opt_alerts) = x;'
+                        - label: {text: "No molestar", align: TOP_LEFT, y: 78, text_font: ui_font_14b, text_color: c_text}
+                        - label: {text: "De 23:00 a 07:00", align: TOP_LEFT, y: 98, text_color: c_muted}
+                        - switch:
+                            id: sw_dnd
+                            align: TOP_RIGHT
+                            y: 72
+                            width: 56
+                            height: 30
+                            bg_color: c_btn
+                            indicator:
+                              checked:
+                                bg_color: c_accent
+                            knob:
+                              bg_color: c_text
+                            on_change:
+                              then:
+                                - lambda: 'id(opt_dnd) = x;'
+                        - button:
+                            align: TOP_RIGHT
+                            y: 112
+                            width: 136
+                            height: 36
+                            pad_all: 0
+                            widgets:
+                              - label: {text: "Probar alerta", align: CENTER, text_font: ui_font_14b}
+                            on_click:
+                              then:
+                                - script.execute: {id: show_cam, cam: dashcam, title: "Prueba de alerta · Cam4K", alert: true}
+                  - obj:
+                      x: 408
+                      y: 210
+                      width: 376
+                      height: 138
+                      radius: 20
+                      bg_color: c_card
+                      border_width: 0
+                      pad_all: 16
+                      scrollable: false
+                      widgets:
+                        - label: {text: "Sistema", align: TOP_LEFT, text_font: font_title, text_color: c_text}
+                        - label: {id: sys_info, text: "Cargando...", align: TOP_LEFT, y: 30, text_color: c_muted}
+                        - button:
+                            align: BOTTOM_RIGHT
+                            width: 110
+                            height: 36
+                            pad_all: 0
+                            bg_color: c_alert
+                            border_color: c_alert
+                            widgets:
+                              - label: {text: "Reiniciar", align: CENTER, text_font: ui_font_14b, text_color: my_white}
+                            on_click:
+                              then:
+                                - switch.turn_on: device_restart
 
-# --- BARRA DE ESTADO INFERIOR (Ajustada para iconos de 50px) ---
+        ########################################################################
+        # CÁMARA EN GRANDE / ALERTA DE PERSONA (show_cam). Tocar = cerrar.
+        ########################################################################
+        - obj:
+            id: cam_popup
+            hidden: true
+            x: 0
+            y: 0
+            width: 800
+            height: 480
+            radius: 0
+            pad_all: 0
+            border_width: 0
+            bg_color: my_black
+            bg_opa: 90%
+            scrollable: false
+            on_click:
+              then:
+                - lambda: 'lv_obj_add_flag(id(cam_popup), LV_OBJ_FLAG_HIDDEN);'
+                - script.stop: show_cam
+            widgets:
+              - obj:
+                  id: cam_popup_bar
+                  align: TOP_MID
+                  y: 24
+                  width: 640
+                  height: 48
+                  radius: 12
+                  pad_all: 0
+                  border_width: 0
+                  bg_color: c_card
+                  clickable: false
+                  scrollable: false
+                  widgets:
+                    - label: {id: cam_popup_title, text: "", align: LEFT_MID, x: 16, text_font: font_title, text_color: my_white}
+                    - label: {text: "", align: RIGHT_MID, x: -16, text_font: montserrat_16, text_color: my_white}   # usa montserrat_16 = la incluye en el build (fallback de ui_font_16)
+              - image: {id: cam_popup_img, src: cam_big, align: TOP_MID, y: 84}
 
-# 1. STATUS HOME ASSISTANT
-        - image:
-            id: ha_status_widget
-            src: img_ha_icon
-            x: 15
-            y: 415 # Subimos un poco para que el icono de 50px no se corte
-            width: 50
-            height: 50
-            image_recolor: my_red
-            image_recolor_opa: 100%
-            align: TOP_LEFT
-
-# 2. INDICADOR WIFI
-        - image:
-            id: wifi_widget
-            src: img_wifi_off
-            x: 75 # Espacio para el icono anterior
-            y: 415
-            width: 50
-            height: 50
-            image_recolor: my_red
-            image_recolor_opa: 100%
-            align: TOP_LEFT
-
-        - label:
-            id: wifi_pct_label
-            text: "0%"
-            x: 125 # A la par del icono wifi
-            y: 430 # Centrado verticalmente respecto al icono de 50px
-            text_font: ui_font_16
-            text_color: my_white
-            align: TOP_LEFT
-
-# 3. SENSORES EDUARDO ROOM (Temperatura + Humedad)
-        - image:
-            src: temperatura_icon
-            x: 175
-            y: 415
-            width: 50
-            height: 50
-            image_recolor: my_cyan
-            image_recolor_opa: 100%
-            align: TOP_LEFT
-        - label:
-            id: temp_val
-            text: "--°"
-            x: 220
-            y: 430
-            text_font: ui_font_16
-            text_color: my_white
-            align: TOP_LEFT
-
-        - image:
-            src: humedad_icon
-            x: 255
-            y: 415
-            width: 50
-            height: 50
-            image_recolor: my_cyan
-            image_recolor_opa: 100%
-            align: TOP_LEFT
-        - label:
-            id: hum_val
-            text: "--%"
-            x: 300
-            y: 430
-            text_font: ui_font_16
-            text_color: my_white
-            align: TOP_LEFT
-
-# 4. SENSORES 3D ROOM (Icono Room + Temp + Hum)
-        - image:
-            src: i3d_icon 
-            x: 350
-            y: 415
-            width: 50
-            height: 50
-            image_recolor: my_yellow # Color distinto para diferenciar habitaciones
-            image_recolor_opa: 100%
-            align: TOP_LEFT
-
-        - image:
-            src: temperatura_icon
-            x: 410
-            y: 415
-            width: 50
-            height: 50
-            image_recolor: my_yellow
-            image_recolor_opa: 100%
-            align: TOP_LEFT
-        - label:
-            id: temp_val_3d
-            text: "--°"
-            x: 455
-            y: 430
-            text_font: ui_font_16
-            text_color: my_white
-            align: TOP_LEFT
-
-        - image:
-            src: humedad_icon
-            x: 490
-            y: 415
-            width: 50
-            height: 50
-            image_recolor: my_yellow
-            image_recolor_opa: 100%
-            align: TOP_LEFT
-        - label:
-            id: hum_val_3d
-            text: "--%"
-            x: 535
-            y: 430
-            text_font: ui_font_16
-            text_color: my_white
-            align: TOP_LEFT
-# --- BATERÍA (Encima del Reloj) ---
-        - image:
-            id: bat_icon_widget
-            src: img_bat_50
-            x: -70          # Un poco a la izquierda del texto
-            y: 365          # 50px ARRIBA del reloj
-            width: 50
-            height: 50
-            image_recolor: my_white
-            image_recolor_opa: 100%
-            align: TOP_RIGHT
-
-        - label:
-            id: bat_label_widget
-            text: "--%"
-            x: -25          # Pegado al borde derecho
-            y: 380          # Centrado verticalmente con el icono
-            text_font: ui_font_16 # Letra pequeña pero legible
-            text_color: my_white
-            align: TOP_RIGHT
-# --- SECCIÓN DEL RELOJ (Extremo Derecho con Icono) ---
-        - image:
-            id: clock_icon_status
-            src: clock_icon # Asegúrate que este ID apunte a tu clock.png en la sección image
-            x: -160         # Lo movemos a la izquierda del texto del reloj
-            y: 415          # Alineado con los otros iconos de 50px
-            width: 50
-            height: 50
-            image_recolor: my_white
-            image_recolor_opa: 100%
-            align: TOP_RIGHT
-
-        - label:
-            id: time_hour
-            text: "00:00"
-            x: -15
-            y: 410
-            width: 150      # Reducimos un poco el ancho para que no choque con el icono
-            height: 60
-            align: TOP_RIGHT
-            text_font: font_clock
-            text_color: my_white
-            text_align: RIGHT
-
+        # Capa negra que simula la pantalla apagada (siempre al final = encima de todo)
         - obj:
             id: blackout_screen
             width: 800
             height: 480
             x: 0
             y: 0
+            radius: 0
+            border_width: 0
             bg_color: my_black
             bg_opa: 100%
+            scrollable: false
+            widgets:
+              # Reloj en reposo (visible solo con la opción activada; lo mueve update_clock)
+              - obj:
+                  id: idle_clock
+                  hidden: true
+                  align: CENTER
+                  width: SIZE_CONTENT
+                  height: SIZE_CONTENT
+                  pad_all: 0
+                  bg_opa: 0%
+                  border_width: 0
+                  clickable: false
+                  scrollable: false
+                  layout:
+                    type: FLEX
+                    flex_flow: COLUMN
+                    flex_align_cross: CENTER
+                  widgets:
+                    - label: {id: idle_time, text: "--:--", text_font: font_idle, text_color: c_muted}
+                    - label: {id: idle_date, text: "", text_font: ui_font_16, text_color: c_muted}
 
     
 
@@ -1356,12 +1922,13 @@ display:
       ignore_strapping_warning: true
     pclk_pin: 7
     pclk_inverted: true
-    hsync_back_porch: 40
-    hsync_front_porch: 40
-    hsync_pulse_width: 48
-    vsync_back_porch: 32
-    vsync_front_porch: 32
-    vsync_pulse_width: 16
+    # Márgenes de Waveshare (ST7262): ~34 fps a 14MHz (antes 40/40/48 y 32/32/16 = ~27 fps)
+    hsync_back_porch: 8
+    hsync_front_porch: 8
+    hsync_pulse_width: 4
+    vsync_back_porch: 8
+    vsync_front_porch: 8
+    vsync_pulse_width: 4
     data_pins:
       red:
         - 1
