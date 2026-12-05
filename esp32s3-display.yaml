@@ -55,6 +55,8 @@ esphome:
     priority: -100
     then:
       - lambda: |-
+          // Loop de ESPHome cada 2 ms (antes 16) para que LVGL cumpla su refresh_interval
+          App.set_loop_interval(2);
           // Reseteamos el contador de actividad al arrancar
           lv_disp_trig_activity(id(screen).get_disp());
           // Ocultar cuadro negro inicial
@@ -69,29 +71,18 @@ esphome:
           if (id(opt_clock_idle)) lv_obj_add_state(id(sw_clock_idle), LV_STATE_CHECKED);
           if (id(opt_alerts)) lv_obj_add_state(id(sw_alerts), LV_STATE_CHECKED);
           if (id(opt_dnd)) lv_obj_add_state(id(sw_dnd), LV_STATE_CHECKED);
-          // Cambio de pestaña instantáneo: el S3 no alcanza para animar el arrastre
-          // de páginas (se ve cortado), así que se desactiva el scroll del tabview y
-          // el swipe izquierda/derecha cambia de pestaña sin animación.
+          // Las páginas se arrastran con el dedo (scroll nativo del tabview, con snap a la
+          // página). Cada página por dentro no se desplaza.
           lv_obj_t *cont = lv_tabview_get_content(id(paginador));
-          lv_obj_remove_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
           for (uint32_t i = 0; i < lv_obj_get_child_count(cont); i++)
             lv_obj_remove_flag(lv_obj_get_child(cont, i), LV_OBJ_FLAG_SCROLLABLE);
-          lv_indev_add_event_cb(lv_indev_get_next(nullptr), [](lv_event_t *e) {
-            if (!lv_obj_has_flag(id(blackout_screen), LV_OBJ_FLAG_HIDDEN)) return;  // pantalla apagada
-            if (!lv_obj_has_flag(id(cam_popup), LV_OBJ_FLAG_HIDDEN)) return;        // cámara en grande abierta
-            lv_obj_t *tv = id(paginador);
-            int32_t idx = lv_tabview_get_tab_active(tv);
-            lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
-            if (dir == LV_DIR_LEFT) idx++;
-            else if (dir == LV_DIR_RIGHT) idx--;
-            else return;
-            // Al soltar no debe contar como toque: si el swipe empezó sobre una tarjeta no la prende/apaga
-            lv_indev_wait_release(lv_indev_active());
-            if (idx < 0 || idx >= (int32_t) lv_tabview_get_tab_count(tv)) return;
-            lv_tabview_set_active(tv, idx, LV_ANIM_OFF);
-          }, LV_EVENT_GESTURE, nullptr);
+          // La pantalla raíz no se desplaza (quedaba "subida" al encender)
+          lv_obj_remove_flag(lv_screen_active(), LV_OBJ_FLAG_SCROLLABLE);
+          reset_scroll_y(lv_screen_active());
       - script.execute: screen_timer
       - script.execute: update_clock
+      - delay: 2s
+      - lambda: 'reset_scroll_y(lv_screen_active());'   # por si el layout terminó de acomodarse tarde
 
 psram:
   mode: octal
@@ -205,12 +196,16 @@ ota:
 ################################################################################
 wifi:
   networks:
-    - ssid: !secret wifi_ssid
+    - ssid: !secret wifi_ssid_guest      # DevInvitados (DHCP), preferida
+      password: !secret wifi_password_guest
+      priority: 10
+    - ssid: !secret wifi_ssid            # Development, IP fija
       password: !secret wifi_password
-  manual_ip:
-    static_ip: ${device_ip_address}
-    gateway: !secret gateway_address
-    subnet: !secret subnet_address
+      priority: 0
+      manual_ip:
+        static_ip: ${device_ip_address}
+        gateway: !secret gateway_address
+        subnet: !secret subnet_address
   power_save_mode: NONE
   fast_connect: false
   output_power: 20dBm   # Máxima potencia para el ESP32-S3
@@ -321,6 +316,8 @@ switch:
   - {platform: homeassistant, id: airwick_enchufe, name: airwick, entity_id: switch.pecera_enchufe_1}          # btn_Tab2_id12
   - {platform: homeassistant, id: ac_3d, name: ac_3d, entity_id: switch.air_conditioner}                       # btn_Tab2_id13
   - {platform: homeassistant, id: holo_luz, name: holograma, entity_id: light.ventilador_holografico}          # btn_Tab2_id14
+  - {platform: homeassistant, id: luz_3d, name: luz_3d, entity_id: switch.3d_room_3d_light}                    # btn_Tab2_id15
+  - {platform: homeassistant, id: led_bars_todas, name: led_bars_todas, entity_id: light.led_bars_todas}      # btn_Tab2_id16 (barras LED audiorrítmicas)
 
 
 ################################################################################
@@ -344,7 +341,7 @@ http_request:
   verify_ssl: false
   timeout: 5s
 
-# 5 miniaturas (página Cámaras) + 1 grande (popup / alerta de persona).
+# 6 miniaturas (página Cámaras) + 1 grande (popup / alerta de persona).
 # Se descargan solo cuando se ven (ver interval: abajo), nunca solas.
 online_image:
   - {id: cam_img_1, url: "${frigate_url}/api/dashcam/latest.jpg?height=140", format: JPEG, type: RGB565, update_interval: never, buffer_size: 32768, on_download_finished: {then: [lvgl.image.update: {id: cam_w1, src: cam_img_1}]}}
@@ -352,6 +349,7 @@ online_image:
   - {id: cam_img_3, url: "${frigate_url}/api/wyze_150/latest.jpg?height=140", format: JPEG, type: RGB565, update_interval: never, buffer_size: 32768, on_download_finished: {then: [lvgl.image.update: {id: cam_w3, src: cam_img_3}]}}
   - {id: cam_img_4, url: "${frigate_url}/api/wyze_pan/latest.jpg?height=140", format: JPEG, type: RGB565, update_interval: never, buffer_size: 32768, on_download_finished: {then: [lvgl.image.update: {id: cam_w4, src: cam_img_4}]}}
   - {id: cam_img_5, url: "${frigate_url}/api/dvr1/latest.jpg?height=140", format: JPEG, type: RGB565, update_interval: never, buffer_size: 32768, on_download_finished: {then: [lvgl.image.update: {id: cam_w5, src: cam_img_5}]}}
+  - {id: cam_img_6, url: "${frigate_url}/api/creality/latest.jpg?height=140", format: JPEG, type: RGB565, update_interval: never, buffer_size: 32768, on_download_finished: {then: [lvgl.image.update: {id: cam_w6, src: cam_img_6}]}}
   - id: cam_big
     url: "${frigate_url}/api/dashcam/latest.jpg?height=360"
     format: JPEG
@@ -397,8 +395,9 @@ interval:
             case 2: id(cam_img_3)->update(); break;
             case 3: id(cam_img_4)->update(); break;
             case 4: id(cam_img_5)->update(); break;
+            case 5: id(cam_img_6)->update(); break;
           }
-          id(cam_rr) = (id(cam_rr) + 1) % 5;
+          id(cam_rr) = (id(cam_rr) + 1) % 6;
 
 # Detección de persona de Frigate (vía HA): abre la cámara en grande con el recuadro
 # y marca la miniatura con un punto rojo mientras dure.
@@ -469,7 +468,7 @@ script:
       - delay: 300ms
 
       # Ahora sí, ocultamos la capa negra y revelamos el dashboard
-      - lambda: 'lv_obj_add_flag(id(blackout_screen), LV_OBJ_FLAG_HIDDEN);'
+      - lambda: 'reset_scroll_y(lv_screen_active()); lv_obj_add_flag(id(blackout_screen), LV_OBJ_FLAG_HIDDEN);'
 
       - delay: !lambda return id(screen_timeout_ms);
       # "Siempre encendida": no se duerme hasta que se desactive
@@ -806,6 +805,8 @@ text_sensor:
   - {platform: homeassistant, id: st_Tab2_id12, entity_id: switch.pecera_enchufe_1, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id12), id(lbl_Tab2_id12), x, ACC_AIR);']}}
   - {platform: homeassistant, id: st_Tab2_id13, entity_id: switch.air_conditioner, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id13), id(lbl_Tab2_id13), x, ACC_AC); lv_obj_set_style_opa(id(ac3d_bg), x == "on" ? LV_OPA_40 : 38, LV_PART_MAIN);']}}
   - {platform: homeassistant, id: st_Tab2_id14, entity_id: light.ventilador_holografico, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id14), id(lbl_Tab2_id14), x, ACC_LIGHT, id(bar_Tab2_id14)); lv_obj_set_style_opa(id(holo_bg), x == "on" ? LV_OPA_50 : 38, LV_PART_MAIN); lv_obj_set_style_opa(id(holo_bg2), x == "on" ? LV_OPA_70 : 46, LV_PART_MAIN);']}}
+  - {platform: homeassistant, id: st_Tab2_id15, entity_id: switch.3d_room_3d_light, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id15), id(lbl_Tab2_id15), x, ACC_LIGHT);']}}
+  - {platform: homeassistant, id: st_Tab2_id16, entity_id: light.led_bars_todas, internal: true, on_value: {then: [lambda: 'card_set(id(btn_Tab2_id16), id(lbl_Tab2_id16), x, ACC_LIGHT, id(bar_Tab2_id16));']}}
 
   # --- Brillo de las luces (atributo brightness 0-255 -> barra 0-100) ---
   - {platform: homeassistant, id: bri_Tab1_id4, entity_id: light.awtrix_e159dc_matrix, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab1_id4), x);']}}
@@ -817,6 +818,7 @@ text_sensor:
   - {platform: homeassistant, id: bri_Tab2_id6, entity_id: light.gabinete, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab2_id6), x);']}}
   - {platform: homeassistant, id: bri_Tab2_id9, entity_id: light.server_monitor_brillo_pantalla, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab2_id9), x);']}}
   - {platform: homeassistant, id: bri_Tab2_id14, entity_id: light.ventilador_holografico, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab2_id14), x);']}}
+  - {platform: homeassistant, id: bri_Tab2_id16, entity_id: light.led_bars_todas, attribute: brightness, internal: true, on_value: {then: [lambda: 'card_bri(id(bar_Tab2_id16), x);']}}
 
 ################################################################################
 # Images
@@ -1123,7 +1125,8 @@ font:
 lvgl:
   log_level: none
   color_depth: 16
-  buffer_size: 5%       # REDUCIDO para mejorar latencia
+  buffer_size: 5%       # más grande no cabe en la RAM interna (con 25% se colgaba)
+  refresh_interval: 33ms  # 30 fps fijos = un cuadro por refresco del panel (~30 Hz)
   update_interval: 33ms # 30fps aprox para animaciones fluidas
   text_font: ui_font_16
   width: 800
@@ -1536,6 +1539,8 @@ lvgl:
                         - {button: {id: btn_Tab2_id8, width: 103, height: 105, on_click: {then: [switch.toggle: pixel_enchufe]}, widgets: [{image: {src: pixel_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Pixel", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id8, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
                         - {button: {id: btn_Tab2_id9, width: 103, height: 105, on_click: {then: [switch.toggle: monitor_enchufe]}, widgets: [{image: {src: monitor_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Monitor", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id9, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}, {bar: {id: bar_Tab2_id9, align: BOTTOM_LEFT, y: 7, width: 83, height: 4, min_value: 0, max_value: 100, value: 0, bg_color: c_bar_bg, indicator: {bg_color: c_on_icon}}}]}}
                         - {button: {id: btn_Tab2_id12, width: 103, height: 105, on_click: {then: [switch.toggle: airwick_enchufe]}, widgets: [{image: {src: purifier_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Airwick", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id12, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab2_id15, width: 103, height: 105, on_click: {then: [switch.toggle: luz_3d]}, widgets: [{image: {src: lightbulb_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "Luz 3D", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id15, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}]}}
+                        - {button: {id: btn_Tab2_id16, width: 103, height: 105, on_click: {then: [switch.toggle: led_bars_todas]}, widgets: [{image: {src: led_icon, align: TOP_LEFT, image_recolor: my_white, image_recolor_opa: 100%}}, {label: {text: "LED Bars", align: BOTTOM_LEFT, y: -16, text_font: ui_font_14b}}, {label: {id: lbl_Tab2_id16, text: "...", align: BOTTOM_LEFT, text_color: c_muted}}, {bar: {id: bar_Tab2_id16, align: BOTTOM_LEFT, y: 7, width: 83, height: 4, min_value: 0, max_value: 100, value: 0, bg_color: c_bar_bg, indicator: {bg_color: c_on_icon}}}]}}
 
               ##################################################################
               # CÁMARAS (Frigate)
@@ -1597,7 +1602,7 @@ lvgl:
                         - image: {id: cam_w3, src: cam_img_3, align: CENTER}
                         - obj: {align: BOTTOM_MID, width: 248, height: 26, radius: 0, pad_all: 0, border_width: 0, bg_color: my_black, bg_opa: 55%, clickable: false, scrollable: false, widgets: [{label: {text: "Garage", align: LEFT_MID, x: 10, text_font: ui_font_14b, text_color: c_text}}]}
                   - obj:
-                      x: 146
+                      x: 16
                       y: 168
                       width: 248
                       height: 140
@@ -1614,7 +1619,7 @@ lvgl:
                         - image: {id: cam_w4, src: cam_img_4, align: CENTER}
                         - obj: {align: BOTTOM_MID, width: 248, height: 26, radius: 0, pad_all: 0, border_width: 0, bg_color: my_black, bg_opa: 55%, clickable: false, scrollable: false, widgets: [{label: {text: "Wyze Pan", align: LEFT_MID, x: 10, text_font: ui_font_14b, text_color: c_text}}]}
                   - obj:
-                      x: 406
+                      x: 276
                       y: 168
                       width: 248
                       height: 140
@@ -1630,6 +1635,23 @@ lvgl:
                       widgets:
                         - image: {id: cam_w5, src: cam_img_5, align: CENTER}
                         - obj: {align: BOTTOM_MID, width: 248, height: 26, radius: 0, pad_all: 0, border_width: 0, bg_color: my_black, bg_opa: 55%, clickable: false, scrollable: false, widgets: [{label: {text: "DVR1", align: LEFT_MID, x: 10, text_font: ui_font_14b, text_color: c_text}}]}
+                  - obj:
+                      x: 536
+                      y: 168
+                      width: 248
+                      height: 140
+                      pad_all: 0
+                      radius: 12
+                      clip_corner: true
+                      border_width: 0
+                      bg_color: c_card
+                      scrollable: false
+                      on_click:
+                        then:
+                          - script.execute: {id: show_cam, cam: creality, title: "Creality", alert: false}
+                      widgets:
+                        - image: {id: cam_w6, src: cam_img_6, align: CENTER}
+                        - obj: {align: BOTTOM_MID, width: 248, height: 26, radius: 0, pad_all: 0, border_width: 0, bg_color: my_black, bg_opa: 55%, clickable: false, scrollable: false, widgets: [{label: {text: "Creality", align: LEFT_MID, x: 10, text_font: ui_font_14b, text_color: c_text}}]}
                   - obj: {id: cam_dot_1, hidden: true, x: 240, y: 24, width: 14, height: 14, radius: 7, bg_color: c_alert, border_width: 2, border_color: my_white, clickable: false, scrollable: false}
                   - obj: {id: cam_dot_2, hidden: true, x: 500, y: 24, width: 14, height: 14, radius: 7, bg_color: c_alert, border_width: 2, border_color: my_white, clickable: false, scrollable: false}
                   - obj: {id: cam_dot_3, hidden: true, x: 760, y: 24, width: 14, height: 14, radius: 7, bg_color: c_alert, border_width: 2, border_color: my_white, clickable: false, scrollable: false}
@@ -1904,7 +1926,7 @@ display:
     update_interval: never
     auto_clear_enabled: false
     color_order: RGB
-    pclk_frequency: 14MHZ
+    pclk_frequency: 12.2MHZ   # ~30 Hz, igual a los 30 fps de LVGL. Más Hz = menos fps: el bounce buffer copia cada refresco con la CPU
     reset_pin:
       ch422g: ch422g_hub
       number: 3
@@ -1922,7 +1944,7 @@ display:
       ignore_strapping_warning: true
     pclk_pin: 7
     pclk_inverted: true
-    # Márgenes de Waveshare (ST7262): ~34 fps a 14MHz (antes 40/40/48 y 32/32/16 = ~27 fps)
+    # Márgenes de Waveshare (ST7262): 816x496 pclk por cuadro -> 12.2MHz = ~30 Hz
     hsync_back_porch: 8
     hsync_front_porch: 8
     hsync_pulse_width: 4

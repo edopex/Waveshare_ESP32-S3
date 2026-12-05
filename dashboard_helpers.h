@@ -88,3 +88,12 @@ inline void card_bri(lv_obj_t *bar, const std::string &s) {
   int v = atoi(s.c_str());
   lv_bar_set_value(bar, v * 100 / 255, LV_ANIM_OFF);
 }
+
+// Devuelve a y=0 el scroll vertical de un objeto y de todos sus hijos. Arregla la
+// pantalla que a veces queda "subida" (al arrancar/despertar) sin tocar el scroll
+// horizontal del tabview (pestaña activa).
+inline void reset_scroll_y(lv_obj_t *obj) {
+  if (obj == nullptr) return;
+  if (lv_obj_get_scroll_y(obj) != 0) lv_obj_scroll_to_y(obj, 0, LV_ANIM_OFF);
+  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) reset_scroll_y(lv_obj_get_child(obj, i));
+}
